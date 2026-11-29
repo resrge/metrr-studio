@@ -1,0 +1,5 @@
+# Only the two endpoints are reachable; the config and shared code are not.
+<FilesMatch "^(config|config\.example|common)\.php$">
+  Require all denied
+</FilesMatch>
+Options -Indexes

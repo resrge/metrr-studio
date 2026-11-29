@@ -1,0 +1,8 @@
+node_modules/
+engine/target/
+engine/engine.node
+engine/*.dll
+third_party/
+out/
+dist/
+installer/Output/

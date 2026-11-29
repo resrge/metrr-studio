@@ -1,0 +1,198 @@
+{
+  "Name": "Metrr Studio",
+  "Version": "0.12.0.0",
+  "Author": "resrge",
+  "URL": "https://metrrstudio.com",
+  "Description": "Control Metrr Studio: scenes, mutes, sources, going live, recording and sound pads, with keys that light up to match.",
+  "Icon": "images/plugin",
+  "CategoryIcon": "images/category",
+  "Category": "Metrr Studio",
+  "CodePath": "plugin.html",
+  "PropertyInspectorPath": "pi.html",
+  "SDKVersion": 2,
+  "Software": {
+    "MinimumVersion": "6.0"
+  },
+  "OS": [
+    {
+      "Platform": "windows",
+      "MinimumVersion": "10"
+    },
+    {
+      "Platform": "mac",
+      "MinimumVersion": "10.15"
+    }
+  ],
+  "UUID": "com.resrge.metrr",
+  "Actions": [
+    {
+      "UUID": "com.resrge.metrr.scene",
+      "Name": "Scene",
+      "Tooltip": "Switch to a scene. Lights up while it is live.",
+      "Icon": "images/action-scene",
+      "States": [
+        {
+          "Image": "images/scene-off",
+          "TitleAlignment": "bottom",
+          "FontSize": "10"
+        },
+        {
+          "Image": "images/scene-on",
+          "TitleAlignment": "bottom",
+          "FontSize": "10"
+        }
+      ],
+      "DisableAutomaticStates": true,
+      "SupportedInMultiActions": true,
+      "Controllers": [
+        "Keypad"
+      ]
+    },
+    {
+      "UUID": "com.resrge.metrr.mute",
+      "Name": "Mute",
+      "Tooltip": "Mute or unmute a mixer strip. Lights up red while muted.",
+      "Icon": "images/action-mute",
+      "States": [
+        {
+          "Image": "images/mute-off",
+          "TitleAlignment": "bottom",
+          "FontSize": "10"
+        },
+        {
+          "Image": "images/mute-on",
+          "TitleAlignment": "bottom",
+          "FontSize": "10"
+        }
+      ],
+      "DisableAutomaticStates": true,
+      "SupportedInMultiActions": true,
+      "Controllers": [
+        "Keypad"
+      ]
+    },
+    {
+      "UUID": "com.resrge.metrr.source",
+      "Name": "Show / Hide Source",
+      "Tooltip": "Show or hide a source in a scene.",
+      "Icon": "images/action-source",
+      "States": [
+        {
+          "Image": "images/source-on",
+          "TitleAlignment": "bottom",
+          "FontSize": "10"
+        },
+        {
+          "Image": "images/source-off",
+          "TitleAlignment": "bottom",
+          "FontSize": "10"
+        }
+      ],
+      "DisableAutomaticStates": true,
+      "SupportedInMultiActions": true,
+      "Controllers": [
+        "Keypad"
+      ]
+    },
+    {
+      "UUID": "com.resrge.metrr.stream",
+      "Name": "Go Live",
+      "Tooltip": "Start or end the stream. Red while live.",
+      "Icon": "images/action-stream",
+      "States": [
+        {
+          "Image": "images/stream-off",
+          "TitleAlignment": "bottom",
+          "FontSize": "10"
+        },
+        {
+          "Image": "images/stream-on",
+          "TitleAlignment": "bottom",
+          "FontSize": "10"
+        }
+      ],
+      "DisableAutomaticStates": true,
+      "SupportedInMultiActions": true,
+      "Controllers": [
+        "Keypad"
+      ]
+    },
+    {
+      "UUID": "com.resrge.metrr.record",
+      "Name": "Record",
+      "Tooltip": "Start or stop recording. Red while recording.",
+      "Icon": "images/action-record",
+      "States": [
+        {
+          "Image": "images/record-off",
+          "TitleAlignment": "bottom",
+          "FontSize": "10"
+        },
+        {
+          "Image": "images/record-on",
+          "TitleAlignment": "bottom",
+          "FontSize": "10"
+        }
+      ],
+      "DisableAutomaticStates": true,
+      "SupportedInMultiActions": true,
+      "Controllers": [
+        "Keypad"
+      ]
+    },
+    {
+      "UUID": "com.resrge.metrr.pad",
+      "Name": "Sound Pad",
+      "Tooltip": "Play a soundboard pad.",
+      "Icon": "images/action-pad",
+      "States": [
+        {
+          "Image": "images/pad",
+          "TitleAlignment": "bottom",
+          "FontSize": "10"
+        }
+      ],
+      "DisableAutomaticStates": true,
+      "SupportedInMultiActions": true,
+      "Controllers": [
+        "Keypad"
+      ]
+    },
+    {
+      "UUID": "com.resrge.metrr.transition",
+      "Name": "Transition",
+      "Tooltip": "Studio Mode: send the preview scene live.",
+      "Icon": "images/action-transition",
+      "States": [
+        {
+          "Image": "images/transition",
+          "TitleAlignment": "bottom",
+          "FontSize": "10"
+        }
+      ],
+      "DisableAutomaticStates": true,
+      "SupportedInMultiActions": true,
+      "Controllers": [
+        "Keypad"
+      ]
+    },
+    {
+      "UUID": "com.resrge.metrr.screenshot",
+      "Name": "Screenshot",
+      "Tooltip": "Save a screenshot of the program.",
+      "Icon": "images/action-screenshot",
+      "States": [
+        {
+          "Image": "images/screenshot",
+          "TitleAlignment": "bottom",
+          "FontSize": "10"
+        }
+      ],
+      "DisableAutomaticStates": true,
+      "SupportedInMultiActions": true,
+      "Controllers": [
+        "Keypad"
+      ]
+    }
+  ]
+}

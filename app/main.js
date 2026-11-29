@@ -1,0 +1,1434 @@
+// Main process: owns the native engine, settings, the scene collection file, and IPC.
+const { app, BrowserWindow, ipcMain, dialog, shell, safeStorage, crashReporter, nativeImage, globalShortcut } = require('electron');
+const path = require('node:path');
+const fs = require('node:fs');
+
+// ---------------------------------------------------------------------------
+// Engine
+// ---------------------------------------------------------------------------
+
+let engine = null;
+let engineLoadError = null;
+let enginePath = null;
+try {
+  // Installed builds keep the engine (and its FFmpeg DLLs) outside the asar archive.
+  enginePath = path.join(__dirname, '..', 'engine', 'engine.node').replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
+  engine = require(enginePath);
+} catch (err) {
+  engineLoadError = err.message;
+}
+
+let gpu = null; // { adapter, backend } once running
+let engineStartError = null;
+
+function requireEngine() {
+  if (!engine) throw new Error('The engine is not built yet. Run "npm run build:engine".');
+  return engine;
+}
+
+function sendPreview(frame) {
+  if (win && !win.isDestroyed()) win.webContents.send('preview:frame', frame);
+}
+
+async function startEngine() {
+  if (!engine) return;
+  try {
+    gpu = await engine.startEngine(
+      {
+        canvasWidth: settings.canvasWidth,
+        canvasHeight: settings.canvasHeight,
+        fps: settings.fps,
+        previewWidth: settings.previewWidth,
+      },
+      sendPreview,
+    );
+    engineStartError = null;
+  } catch (err) {
+    gpu = null;
+    engineStartError = err.message;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Settings + scene collection (both JSON files in the app's data folder)
+// ---------------------------------------------------------------------------
+
+const dataFile = (name) => path.join(app.getPath('userData'), name);
+
+// The app was called "Untitled Studio" before it got its name. Carry its settings and scenes over
+// the first time Metrr Studio starts (the old folder is left alone as a backup).
+function migrateFromOldName() {
+  const oldDir = path.join(app.getPath('appData'), 'Untitled Studio');
+  for (const file of ['settings.json', 'scenes.json']) {
+    const from = path.join(oldDir, file);
+    const to = dataFile(file);
+    try {
+      if (fs.existsSync(from) && !fs.existsSync(to)) {
+        fs.mkdirSync(path.dirname(to), { recursive: true });
+        fs.copyFileSync(from, to);
+      }
+    } catch (err) {
+      console.error(`Could not migrate ${file}:`, err);
+    }
+  }
+}
+
+const defaultSettings = () => ({
+  canvasWidth: 1920,
+  canvasHeight: 1080,
+  fps: 60,
+  previewWidth: 960,
+  outputDir: app.getPath('videos'),
+  bitrateKbps: 12000, // recording
+  recordFormat: 'mp4',
+  recordTracks: [0],
+  encoder: 'auto',
+  streamBitrateKbps: 6000,
+  streamTrack: 0,
+  // Twitch VOD track: a second audio mix saved as the VOD and clips (-1 = off). Track 2 is the
+  // usual "everything except music" mix.
+  vodTrack: -1,
+  audioBitrateKbps: 160,
+  // Editable recording: strips on their own audio tracks, chosen sources as their own files,
+  // and a timeline of the scenes, all in one folder (see editable-recording.js).
+  editableRecording: false,
+  stream: { service: 'twitch', server: '', keyEnc: '' },
+  // Remote control (Stream Deck plugin, Touch Portal, Companion, scripts).
+  remote: { enabled: false, port: 4466, lan: false, password: '' },
+  // Streamer extras switched off to save GPU time (family -> false); everything else is on.
+  features: {},
+  // The vertical canvas's own stream (Shorts / TikTok). Its size lives with the scenes.
+  vertical: { service: 'youtube', server: '', keyEnc: '', bitrateKbps: 6000 },
+  // Stream info (title, category, viewers): which platform and the sign-in (encrypted).
+  streamInfo: { platform: '', twitchClientId: '', kickClientId: '', kickClientSecretEnc: '', tokenEnc: '' },
+});
+
+// Ingest servers for the services that have a fixed one. Kick gives each streamer their own
+// server URL (on the Kick dashboard), so it's entered like a custom server.
+const SERVICE_SERVERS = {
+  twitch: 'rtmp://live.twitch.tv/app',
+  youtube: 'rtmp://a.rtmp.youtube.com/live2',
+};
+
+/** Secrets (stream keys, sign-ins) are encrypted with the OS (DPAPI on Windows) before they're written to disk. */
+function seal(secret) {
+  if (!secret) return '';
+  if (safeStorage.isEncryptionAvailable()) return `enc:${safeStorage.encryptString(secret).toString('base64')}`;
+  return `raw:${Buffer.from(secret).toString('base64')}`;
+}
+
+function unseal(v) {
+  v = v || '';
+  try {
+    if (v.startsWith('enc:')) return safeStorage.decryptString(Buffer.from(v.slice(4), 'base64'));
+    if (v.startsWith('raw:')) return Buffer.from(v.slice(4), 'base64').toString();
+  } catch {
+    // Encrypted on another PC / user account: ask for it again.
+  }
+  return '';
+}
+
+function saveStreamKey(key) {
+  settings.stream.keyEnc = seal(key);
+}
+
+function loadStreamKey() {
+  return unseal(settings.stream.keyEnc);
+}
+
+function streamServer() {
+  return SERVICE_SERVERS[settings.stream.service] || settings.stream.server.trim();
+}
+
+// --- Stream info (title, category, viewers) for Twitch and Kick ---------------------------------
+const { StreamInfo } = require('./stream-info');
+const streamInfo = new StreamInfo({
+  getConfig: () => ({ ...settings.streamInfo, kickClientSecret: unseal(settings.streamInfo.kickClientSecretEnc) }),
+  loadToken: () => {
+    try {
+      return JSON.parse(unseal(settings.streamInfo.tokenEnc) || 'null');
+    } catch {
+      return null;
+    }
+  },
+  saveToken: (tok) => {
+    settings.streamInfo.tokenEnc = tok ? seal(JSON.stringify(tok)) : '';
+    writeJson('settings.json', settings);
+  },
+  openUrl: (url) => shell.openExternal(url),
+});
+
+function streamInfoPublic() {
+  const si = settings.streamInfo;
+  return { twitchClientId: si.twitchClientId || '', kickClientId: si.kickClientId || '', hasKickSecret: Boolean(unseal(si.kickClientSecretEnc)), ...streamInfo.status() };
+}
+
+const infoDone = (err) => {
+  if (win && !win.isDestroyed()) win.webContents.send('info:changed', { error: err ? String(err.message || err) : null, status: streamInfoPublic() });
+};
+ipcMain.handle('info:status', () => streamInfoPublic());
+ipcMain.handle('info:signin', (_e, platform) => (platform === 'kick' ? streamInfo.signInKick(infoDone) : streamInfo.signInTwitch(infoDone)));
+ipcMain.handle('info:cancel', () => streamInfo.cancel());
+ipcMain.handle('info:signout', () => {
+  streamInfo.signOut();
+  return streamInfoPublic();
+});
+ipcMain.handle('info:get', () => streamInfo.get());
+ipcMain.handle('info:update', (_e, patch) => streamInfo.update(patch || {}));
+ipcMain.handle('info:search', (_e, q) => streamInfo.searchCategories(q));
+
+const publicSettings = () => {
+  const { stream, vertical, streamInfo, ...rest } = settings;
+  return {
+    ...rest,
+    stream: { service: stream.service, server: stream.server, hasKey: Boolean(loadStreamKey()) },
+    vertical: { service: vertical.service, server: vertical.server, bitrateKbps: vertical.bitrateKbps, hasKey: Boolean(unseal(vertical.keyEnc)) },
+    streamInfo: streamInfoPublic(),
+    serviceServers: SERVICE_SERVERS,
+  };
+};
+
+let settings = null;
+
+function readJson(file, fallback) {
+  try {
+    return JSON.parse(fs.readFileSync(dataFile(file), 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJson(file, value) {
+  try {
+    fs.mkdirSync(app.getPath('userData'), { recursive: true });
+    // Write to a temp file first so a crash mid-write can't leave a half-written file.
+    const tmp = dataFile(`${file}.tmp`);
+    fs.writeFileSync(tmp, JSON.stringify(value, null, 2));
+    fs.renameSync(tmp, dataFile(file));
+  } catch (err) {
+    console.error(`Could not save ${file}:`, err);
+  }
+}
+
+function timestamp() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`;
+}
+
+// ---------------------------------------------------------------------------
+// Window
+// ---------------------------------------------------------------------------
+
+let win = null;
+
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1440,
+    height: 900,
+    minWidth: 1240,
+    minHeight: 760,
+    backgroundColor: '#0d0f13',
+    title: 'Metrr Studio',
+    icon: path.join(__dirname, '..', 'assets', process.platform === 'win32' ? 'icon.ico' : 'icon.png'),
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+    },
+  });
+  // A frozen window is logged, so a freeze can be told apart from a crash afterwards.
+  win.on('unresponsive', () => logCrash('window stopped responding', 'the main or render thread is stuck'));
+  win.on('responsive', () => logCrash('window responding again', ''));
+  win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  // Minimized or hidden: no preview to show, so the engine skips making it (GPU readback and
+  // copying ~2 MB a frame). Streams and recordings are unaffected.
+  const previewOn = (on) => {
+    try {
+      if (gpu) engine?.setPreviewActive(on);
+    } catch {
+      /* older engine */
+    }
+  };
+  win.on('minimize', () => previewOn(false));
+  win.on('hide', () => previewOn(false));
+  win.on('restore', () => previewOn(true));
+  win.on('show', () => previewOn(true));
+  // The X runs the same orderly exit; the window stays up to show it.
+  win.on('close', (event) => {
+    event.preventDefault();
+    requestExit();
+  });
+  win.on('closed', () => {
+    win = null;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// IPC
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Crash safety
+// ---------------------------------------------------------------------------
+// A marker file exists while Metrr runs and is removed on a clean exit. If it's still there at
+// startup, the last session ended in a crash: the UI then starts App Audio paused (the newest,
+// riskiest capture path) so a bad source can't crash Metrr again on every launch.
+// Engine panics go to logs/engine.log; native crash dumps stay on this PC (never uploaded).
+
+const logDir = path.join(app.getPath('userData'), 'logs');
+process.env.METRR_LOG_DIR = logDir;
+crashReporter.start({ uploadToServer: false });
+
+// --- One Metrr at a time -----------------------------------------------------------------------
+// instance.json names the running Metrr (and its helpers). Opening Metrr again brings the open
+// window forward. If the other one is in the middle of closing, this one waits for it; if that
+// one is stuck closing, it's ended (with its helpers) and Metrr opens normally.
+let appAudioHost = null;
+let secondary = false; // another Metrr is open: this one only hands over and exits
+const instanceFile = path.join(app.getPath('userData'), 'instance.json');
+let instanceExtra = {};
+function writeInstance(extra) {
+  if (extra) instanceExtra = { ...instanceExtra, ...extra };
+  try {
+    fs.mkdirSync(path.dirname(instanceFile), { recursive: true });
+    fs.writeFileSync(instanceFile, JSON.stringify({ pid: process.pid, exe: process.execPath, helpers: appAudioHost?.pids() || [], ...instanceExtra }));
+  } catch {
+    /* best effort */
+  }
+}
+function clearInstance() {
+  try {
+    fs.rmSync(instanceFile, { force: true });
+  } catch {
+    /* best effort */
+  }
+}
+function readInstance() {
+  try {
+    return JSON.parse(fs.readFileSync(instanceFile, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+const isAlive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+};
+/** True if `pid` is still a Metrr process (Windows reuses process ids). */
+function isMetrrProcess(pid, exe) {
+  if (!pid || !isAlive(pid)) return false;
+  if (process.platform !== 'win32') return true;
+  try {
+    const out = require('node:child_process').execFileSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true });
+    return out.toLowerCase().includes(`"${path.basename(exe || process.execPath).toLowerCase()}"`);
+  } catch {
+    return false;
+  }
+}
+function killTree(pid) {
+  try {
+    if (process.platform === 'win32') require('node:child_process').execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    else process.kill(pid, 'SIGKILL');
+  } catch {
+    /* already gone */
+  }
+}
+
+const STUCK_CLOSING_MS = 12_000;
+if (!app.requestSingleInstanceLock()) {
+  secondary = true;
+  const other = readInstance();
+  if (other?.shuttingDownSince && isMetrrProcess(other.pid, other.exe)) {
+    // The other Metrr is closing: wait for it (and end it if it's stuck), then open.
+    const waitUntil = other.shuttingDownSince + STUCK_CLOSING_MS;
+    const timer = setInterval(() => {
+      if (isAlive(other.pid) && Date.now() < waitUntil) return;
+      clearInterval(timer);
+      if (isAlive(other.pid)) {
+        killTree(other.pid);
+        for (const pid of other.helpers || []) if (isMetrrProcess(pid, other.exe)) killTree(pid);
+      }
+      app.relaunch();
+      app.exit(0);
+    }, 250);
+  } else {
+    app.exit(0); // the open Metrr comes forward (second-instance below)
+  }
+} else {
+  // A Metrr that didn't close cleanly last time may have left helpers behind: end them.
+  const last = readInstance();
+  if (last && last.pid !== process.pid && !isAlive(last.pid)) {
+    for (const pid of last.helpers || []) if (isMetrrProcess(pid, last.exe)) killTree(pid);
+  }
+  writeInstance();
+  app.on('second-instance', () => {
+    if (!win || win.isDestroyed()) return;
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  });
+}
+
+const runningMarker = path.join(app.getPath('userData'), 'running.lock');
+const crashedLastTime = !secondary && fs.existsSync(runningMarker);
+try {
+  if (!secondary) {
+    fs.mkdirSync(path.dirname(runningMarker), { recursive: true });
+    fs.writeFileSync(runningMarker, String(Date.now()));
+  }
+} catch {
+  /* best effort */
+}
+// Crash breadcrumbs: every camera, screen/window/game capture and audio device Metrr starts is
+// noted here for its first 15 seconds (captures start on threads of their own, so a crash can
+// come a moment after the start). If Metrr dies, the next launch knows what it was starting and
+// keeps those paused, so the app still opens and you can see which source did it.
+const startingFile = path.join(app.getPath('userData'), 'starting.json');
+let crashSuspects = [];
+if (crashedLastTime) {
+  try {
+    crashSuspects = JSON.parse(fs.readFileSync(startingFile, 'utf8'));
+    if (!Array.isArray(crashSuspects)) crashSuspects = [];
+  } catch {
+    crashSuspects = [];
+  }
+}
+try {
+  if (!secondary) fs.rmSync(startingFile, { force: true });
+} catch {
+  /* best effort */
+}
+const recentStarts = new Map(); // key -> { key, label, kind, at }
+const startedKeys = { video: new Set(), audio: new Set() };
+const STARTING_WINDOW_MS = 15000;
+
+function writeStarting() {
+  try {
+    if (recentStarts.size) fs.writeFileSync(startingFile, JSON.stringify([...recentStarts.values()]));
+    else fs.rmSync(startingFile, { force: true });
+  } catch {
+    /* best effort */
+  }
+}
+
+/** Note sources about to start (written to disk before the engine sees them). */
+function noteStarting(kind, entries) {
+  const current = new Set(entries.map((e) => e.key));
+  // Something removed and added again starts again.
+  for (const k of startedKeys[kind]) if (!current.has(k)) startedKeys[kind].delete(k);
+  let added = false;
+  for (const e of entries) {
+    if (startedKeys[kind].has(e.key)) continue;
+    startedKeys[kind].add(e.key);
+    recentStarts.set(e.key, { ...e, kind, at: Date.now() });
+    added = true;
+  }
+  if (!added) return false;
+  writeStarting();
+  setTimeout(() => {
+    for (const [k, v] of recentStarts) if (Date.now() - v.at >= STARTING_WINDOW_MS) recentStarts.delete(k);
+    writeStarting();
+  }, STARTING_WINDOW_MS + 200);
+  return true;
+}
+
+const NATIVE_VIDEO = ['display', 'window', 'game', 'camera'];
+let traceAudio = false;
+let traceVideo = false;
+/** Native video sources the engine will run for this collection (hidden cameras stay off). */
+function nativeVideoEntries(collection) {
+  const shown = new Set([collection.current, collection.studio].filter(Boolean));
+  const kept = new Set((collection.keepCameras || []).map((k) => k.device));
+  const out = new Map();
+  for (const scene of collection.scenes || []) {
+    for (const item of scene.items || []) {
+      const src = item.source;
+      if (!src || !NATIVE_VIDEO.includes(src.type)) continue;
+      if (src.type === 'camera' && src.deactivateWhenHidden !== false && !kept.has(src.device) && !(item.visible && shown.has(scene.id))) continue;
+      const key = JSON.stringify(src);
+      if (!out.has(key)) out.set(key, { key, label: item.name || src.type, type: src.type });
+    }
+  }
+  return [...out.values()];
+}
+
+function clearRunningMarker() {
+  try {
+    fs.rmSync(runningMarker, { force: true });
+    fs.rmSync(startingFile, { force: true });
+  } catch {
+    /* best effort */
+  }
+}
+function logCrash(what, details) {
+  try {
+    fs.mkdirSync(logDir, { recursive: true });
+    fs.appendFileSync(path.join(logDir, 'app.log'), `[${new Date().toISOString()}] ${what}: ${JSON.stringify(details)}\n`);
+  } catch {
+    /* best effort */
+  }
+}
+/** Step-by-step notes for the risky moments (imports, starting devices), written at once so the
+ *  last line survives a crash or a freeze. */
+function trace(step, details = '') {
+  logCrash(step, details);
+}
+app.on('child-process-gone', (_e, details) => logCrash('child process gone', details));
+app.on('render-process-gone', (_e, _wc, details) => logCrash('window process gone', details));
+process.on('uncaughtException', (err) => logCrash('main error', String(err?.stack || err).slice(0, 2000)));
+process.on('unhandledRejection', (err) => logCrash('main promise error', String(err?.stack || err).slice(0, 2000)));
+
+// Bug report: built when asked, shown to you first, saved only where you choose.
+ipcMain.handle('app:bug-report', () => {
+  const { buildReport } = require('./bug-report');
+  const { screen } = require('electron');
+  return buildReport({ app, screen, settings, collection: lastCollection, gpu, engineError: engineStartError, logDir, crashedLastTime });
+});
+ipcMain.handle('app:save-report', async (_e, text) => {
+  const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+  const { canceled, filePath } = await dialog.showSaveDialog(win, {
+    title: 'Save bug report',
+    defaultPath: path.join(app.getPath('desktop'), `Metrr bug report ${stamp}.txt`),
+    filters: [{ name: 'Text', extensions: ['txt'] }],
+  });
+  if (canceled || !filePath) return null;
+  fs.writeFileSync(filePath, String(text));
+  shell.showItemInFolder(filePath);
+  return filePath;
+});
+
+ipcMain.handle('app:open-logs', () => {
+  fs.mkdirSync(logDir, { recursive: true });
+  return shell.openPath(logDir);
+});
+
+ipcMain.handle('app:init', async () => {
+  // Put back missing files before the engine ever tries to load them.
+  const initialCollection = readJson('scenes.json', null);
+  let vaultReport = null;
+  if (initialCollection) {
+    vaultReport = await vault.restoreMissing(initialCollection).catch(() => null);
+    if (vaultReport?.relinked.length) writeJson('scenes.json', initialCollection);
+    lastCollection = initialCollection;
+  }
+  let displays = [];
+  if (engine) {
+    try {
+      displays = engine.listDisplays();
+    } catch {
+      displays = [];
+    }
+  }
+  return {
+    platform: process.platform,
+    engine: {
+      loaded: Boolean(engine),
+      loadError: engineLoadError,
+      startError: engineStartError,
+      version: engine ? engine.engineVersion() : null,
+      captureSupported: engine ? engine.captureSupported() : false,
+      gpu,
+    },
+    displays,
+    settings: publicSettings(),
+    collection: initialCollection,
+    vaultReport,
+    crashedLastTime,
+    crashSuspects,
+  };
+});
+
+ipcMain.handle('displays:list', () => (engine ? engine.listDisplays() : []));
+
+ipcMain.handle('cameras:list', async () => {
+  try {
+    return engine ? await engine.listCameras() : [];
+  } catch {
+    return [];
+  }
+});
+
+ipcMain.handle('audio:devices', () => (engine ? engine.listAudioDevices() : { inputs: [], outputs: [] }));
+ipcMain.handle('audio:apps', async () => {
+  try {
+    return engine ? await engine.listAudioApps() : [];
+  } catch {
+    return [];
+  }
+});
+function syncAppAudio(sources) {
+  if (!engine || !gpu) return;
+  if (!appAudioHost) {
+    const { AppAudioHost } = require('./app-audio-host');
+    appAudioHost = new AppAudioHost(engine, enginePath, logCrash, () => writeInstance());
+  }
+  appAudioHost.sync(sources.filter((a) => a.kind === 'app').map((a) => ({ id: a.id, device: a.device || '', name: a.name })));
+}
+
+let lastEngineAudio = null;
+let lastEngineCollection = null;
+let editable = null; // the editable recording in progress
+
+ipcMain.handle('audio:set', (_e, json) => {
+  try {
+    lastEngineAudio = JSON.parse(json);
+    editable?.noteAudio(lastEngineAudio);
+    const { sources = [] } = lastEngineAudio;
+    const entries = sources.map((a) => ({ key: `audio:${a.kind}:${a.device || ''}`, label: a.name || a.kind, type: a.kind }));
+    if (noteStarting('audio', entries)) {
+      traceAudio = true;
+      trace('audio: starting', entries.map((e) => `${e.label} [${e.type}] ${e.key.split(':').slice(2).join(':') || 'default'}`));
+    }
+  } catch {
+    /* the engine reports bad input itself */
+  }
+  if (engine && gpu) engine.setAudio(json);
+  try {
+    syncAppAudio(JSON.parse(json).sources || []);
+  } catch (e) {
+    logCrash('app audio host', String(e?.message || e));
+  }
+  if (traceAudio) {
+    trace('audio: engine accepted it');
+    traceAudio = false;
+  }
+});
+ipcMain.handle('audio:levels', () => (engine && gpu ? engine.getAudioLevels() : null));
+
+let encoderList = null;
+ipcMain.handle('encoders:list', async () => {
+  if (!engine) return [];
+  if (!encoderList) encoderList = await engine.listEncoders();
+  return encoderList;
+});
+
+// ---------------------------------------------------------------------------
+// Asset vault: file backups, missing-file restore, snapshots, packs
+// ---------------------------------------------------------------------------
+
+const os = require('node:os');
+const { Vault } = require('./vault');
+
+const vault = new Vault(path.join(app.getPath('userData'), 'vault'));
+let lastCollection = null;
+let backupTimer = null;
+
+ipcMain.handle('collection:save', (_e, collection) => {
+  writeJson('scenes.json', collection);
+  lastCollection = collection;
+  vault.snapshot(collection);
+  clearTimeout(backupTimer);
+  backupTimer = setTimeout(() => vault.backup(collection).catch(() => {}), 3000);
+});
+
+// While Metrr runs, put back any file that disappears (a folder cleaned up, a drive re-lettered).
+setInterval(async () => {
+  if (!lastCollection || !win || win.isDestroyed()) return;
+  const report = await vault.restoreMissing(lastCollection).catch(() => null);
+  if (report && (report.restored.length || report.relinked.length)) {
+    win.webContents.send('vault:restored', { ...report, collection: report.relinked.length ? lastCollection : null });
+  }
+}, 30_000);
+
+ipcMain.handle('vault:snapshots', () => vault.listSnapshots());
+ipcMain.handle('vault:snapshot-now', (_e, label) => (lastCollection ? vault.snapshot(lastCollection, { force: true, label: String(label || 'manual') }) : null));
+
+// ---------------------------------------------------------------------------
+// OBS import
+// ---------------------------------------------------------------------------
+
+const obsImport = require('./importers/obs');
+const safeCall = (fn, fallback) => {
+  try {
+    return fn();
+  } catch {
+    return fallback;
+  }
+};
+
+ipcMain.handle('import:obs-list', () => obsImport.findObsCollections(process.env.APPDATA || path.join(os.homedir(), '.config')));
+ipcMain.handle('import:obs-browse', async () => {
+  const result = await dialog.showOpenDialog(win, {
+    title: 'Choose an OBS scene collection (.json)',
+    properties: ['openFile'],
+    filters: [{ name: 'OBS scene collection', extensions: ['json'] }],
+  });
+  return result.canceled ? null : result.filePaths[0];
+});
+ipcMain.handle('import:pick-folder', async () => {
+  const result = await dialog.showOpenDialog(win, { title: 'Folder with the overlay pack’s files', properties: ['openDirectory'] });
+  return result.canceled ? null : result.filePaths[0];
+});
+ipcMain.handle('import:obs-run', async (_e, file, options = {}) => {
+  trace('import: reading', path.basename(String(file)));
+  const obs = JSON.parse(fs.readFileSync(String(file), 'utf8'));
+  const ids = obsImport.endpointIds(obs);
+  let names = [];
+  try {
+    trace('import: looking up audio device names', ids.length);
+    names = engine && ids.length ? await engine.audioEndpointNames(ids) : [];
+  } catch (e) {
+    trace('import: audio device names failed', String(e?.message || e));
+    names = [];
+  }
+  trace('import: listing displays');
+  const displays = engine ? safeCall(() => engine.listDisplays(), []) : [];
+  trace('import: listing cameras');
+  let cameras = [];
+  try {
+    cameras = engine ? await engine.listCameras() : [];
+  } catch (e) {
+    trace('import: cameras failed', String(e?.message || e));
+  }
+  trace('import: converting', { displays: displays.length, cameras: cameras.length });
+  const safe = (fn, fallback) => {
+    try {
+      return fn();
+    } catch {
+      return fallback;
+    }
+  };
+  const env = {
+    baseDir: path.dirname(String(file)),
+    extraDirs: options.searchDir ? [String(options.searchDir)] : [],
+    canvas: { w: settings.canvasWidth || 1920, h: settings.canvasHeight || 1080 },
+    displays,
+    cameras,
+    endpointNames: new Map(ids.map((id, i) => [id, names[i] || ''])),
+    imageSize: (p) => {
+      const size = nativeImage.createFromPath(p).getSize();
+      return size.width > 0 ? { w: size.width, h: size.height } : null;
+    },
+    nestedAsBundles: options.bundles !== false,
+  };
+  const result = obsImport.convertObs(obs, env);
+  trace('import: converted', result.report && { scenes: result.report.scenes, sources: result.report.sources, audio: result.report.audio });
+  return result;
+});
+ipcMain.handle('vault:restore-snapshot', (_e, name) => {
+  const restored = vault.readSnapshot(String(name));
+  if (lastCollection) vault.snapshot(lastCollection, { force: true, label: 'before restore' });
+  writeJson('scenes.json', restored);
+  lastCollection = restored;
+  return true;
+});
+ipcMain.handle('vault:open', () => {
+  fs.mkdirSync(vault.root, { recursive: true });
+  return shell.openPath(vault.root);
+});
+ipcMain.handle('vault:export', async (_e, sceneIds) => {
+  if (!lastCollection) throw new Error('Nothing to export yet.');
+  const result = await dialog.showSaveDialog(win, {
+    title: 'Export scenes',
+    defaultPath: path.join(app.getPath('documents'), 'Metrr scenes.metrrpack'),
+    filters: [{ name: 'Metrr pack', extensions: ['metrrpack'] }],
+  });
+  if (result.canceled || !result.filePath) return null;
+  const out = await vault.exportPack(lastCollection, sceneIds || null, result.filePath, os.tmpdir());
+  return { ...out, path: result.filePath };
+});
+ipcMain.handle('vault:import', async () => {
+  const result = await dialog.showOpenDialog(win, {
+    title: 'Import a Metrr pack',
+    properties: ['openFile'],
+    filters: [{ name: 'Metrr pack', extensions: ['metrrpack'] }],
+  });
+  if (result.canceled || !result.filePaths[0]) return null;
+  if (lastCollection) vault.snapshot(lastCollection, { force: true, label: 'before import' });
+  const into = path.join(app.getPath('userData'), 'imported', `${path.basename(result.filePaths[0], '.metrrpack')}-${Date.now()}`);
+  return vault.importPack(result.filePaths[0], into);
+});
+
+// ---------------------------------------------------------------------------
+// Browser sources (pages rendered off-screen here, frames pushed to the engine)
+// ---------------------------------------------------------------------------
+
+const { BrowserSources } = require('./browser-sources');
+
+let lastInteractFrame = 0;
+const browserSources = new BrowserSources({
+  engine: () => (engine && gpu ? engine : null),
+  fps: () => settings.fps || 30,
+  onFrame: (id, image) => {
+    // Mirror the page into the Interact window at up to ~20 fps.
+    const now = Date.now();
+    if (now - lastInteractFrame < 50 || !win || win.isDestroyed()) return;
+    lastInteractFrame = now;
+    const size = image.getSize();
+    win.webContents.send('browser:frame', { id, width: size.width, height: size.height, jpeg: image.toJPEG(75) });
+  },
+});
+
+ipcMain.handle('engine:set-collection', (_e, json) => {
+  let parsed = null;
+  try {
+    parsed = JSON.parse(json);
+    lastEngineCollection = parsed;
+    editable?.note(parsed);
+    const entries = nativeVideoEntries(parsed);
+    if (noteStarting('video', entries)) {
+      traceVideo = true;
+      trace('scenes: starting', entries.map((e) => `${e.label} [${e.type}]`));
+    }
+  } catch {
+    /* the engine reports bad input itself */
+  }
+  if (engine && gpu) engine.setCollection(json);
+  if (traceVideo) {
+    trace('scenes: engine accepted it');
+    traceVideo = false;
+  }
+  try {
+    browserSources.sync(parsed || JSON.parse(json));
+  } catch (err) {
+    logCrash('browser sources', String(err && err.message));
+  }
+});
+ipcMain.handle('browser:refresh', (_e, id) => browserSources.refresh(String(id)));
+ipcMain.handle('browser:interact', (_e, id) => browserSources.setInteract(id ? String(id) : null));
+ipcMain.handle('browser:input', (_e, id, event) => browserSources.sendInput(String(id), event));
+
+// ---------------------------------------------------------------------------
+// Hotkeys: work while another app (your game) has focus. The UI sends the full list each time it
+// changes; one key can drive several actions.
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Twitch chat (read-only, no login) for the giveaway widget
+// ---------------------------------------------------------------------------
+
+let twitchChat = null;
+ipcMain.handle('sound:play', async (_e, file, volume) => {
+  if (!engine || !gpu) throw new Error('The engine isn’t running');
+  await engine.playSound(String(file), Number(volume) || 1);
+});
+ipcMain.handle('sound:stop', () => engine?.stopSounds());
+ipcMain.handle('sound:playing', () => (engine ? engine.soundsPlaying() : 0));
+
+ipcMain.handle('chat:join', (_e, channel) => {
+  if (!twitchChat) {
+    const { TwitchChat } = require('./twitch-chat');
+    const send = (ch, data) => {
+      if (win && !win.isDestroyed()) win.webContents.send(ch, data);
+    };
+    twitchChat = new TwitchChat((m) => send('chat:message', m), (st) => send('chat:status', st));
+  }
+  twitchChat.join(String(channel || ''));
+});
+
+/**
+ * Keys you type with: a letter, digit, symbol, Space, Enter or Tab, alone or with just Shift.
+ * Windows hands a global hotkey to Metrr instead of the app in front, so taking one of these
+ * (Shift+S is a capital S) would stop you typing it anywhere while Metrr runs. These only work
+ * while Metrr's window is in front.
+ */
+function isTypingKey(accel) {
+  const parts = String(accel).split('+');
+  const key = parts.pop();
+  if (parts.some((m) => m !== 'Shift')) return false;
+  return /^([A-Za-z0-9]|Space|Enter|Tab|Backspace|[-=\[\];',./\\`])$/.test(key);
+}
+
+ipcMain.handle('hotkeys:set', (_e, list) => {
+  globalShortcut.unregisterAll();
+  const byKey = new Map();
+  const local = new Set();
+  for (const entry of Array.isArray(list) ? list : []) {
+    const accel = String(entry?.accel || '').trim();
+    const id = String(entry?.id || '');
+    if (!accel || !id) continue;
+    if (isTypingKey(accel)) {
+      local.add(accel);
+      continue;
+    }
+    if (!byKey.has(accel)) byKey.set(accel, []);
+    byKey.get(accel).push(id);
+  }
+  const failed = [];
+  for (const [accel, ids] of byKey) {
+    let ok = false;
+    try {
+      ok = globalShortcut.register(accel, () => {
+        if (win && !win.isDestroyed()) win.webContents.send('hotkey', ids);
+      });
+    } catch {
+      ok = false;
+    }
+    // Usually another app already owns that key.
+    if (!ok) failed.push(accel);
+  }
+  return { failed, local: [...local] };
+});
+
+ipcMain.handle('engine:status', () => (engine && gpu ? engine.getStatus() : null));
+
+// Canvas size / FPS changes need a fresh render thread.
+ipcMain.handle('settings:update', async (_e, patch) => {
+  const restartKeys = ['canvasWidth', 'canvasHeight', 'fps'];
+  const needsRestart = restartKeys.some((k) => patch[k] !== undefined && patch[k] !== settings[k]);
+  if (patch.fps !== undefined && patch.fps !== settings.fps) browserSources.setFps(patch.fps);
+  const plain = ['bitrateKbps', 'recordFormat', 'recordTracks', 'encoder', 'streamBitrateKbps', 'streamTrack', 'vodTrack', 'editableRecording'];
+  for (const key of [...restartKeys, ...plain]) {
+    if (patch[key] !== undefined) settings[key] = patch[key];
+  }
+  if (patch.features && typeof patch.features === 'object') {
+    // Only "off" switches are kept; anything not listed is on.
+    settings.features = Object.fromEntries(Object.entries(patch.features).filter(([k, v]) => /^[a-z]{2,16}$/.test(k) && v === false));
+  }
+  if (patch.streamInfo && typeof patch.streamInfo === 'object') {
+    const si = patch.streamInfo;
+    const id = (v) => String(v).trim().replace(/[^A-Za-z0-9_-]/g, '').slice(0, 100);
+    if (typeof si.twitchClientId === 'string') settings.streamInfo.twitchClientId = id(si.twitchClientId);
+    if (typeof si.kickClientId === 'string') settings.streamInfo.kickClientId = id(si.kickClientId);
+    if (typeof si.kickClientSecret === 'string' && si.kickClientSecret.trim()) settings.streamInfo.kickClientSecretEnc = seal(si.kickClientSecret.trim());
+  }
+  if (patch.vertical && typeof patch.vertical === 'object') {
+    const v = patch.vertical;
+    if (['youtube', 'tiktok', 'custom'].includes(v.service)) settings.vertical.service = v.service;
+    if (typeof v.server === 'string') settings.vertical.server = v.server.trim().slice(0, 500);
+    if (typeof v.key === 'string' && v.key.trim()) settings.vertical.keyEnc = seal(v.key.trim());
+    if (v.clearKey) settings.vertical.keyEnc = '';
+    if (Number.isFinite(v.bitrateKbps)) settings.vertical.bitrateKbps = Math.round(Math.min(50000, Math.max(500, v.bitrateKbps)));
+  }
+  if (patch.stream) {
+    if (patch.stream.service !== undefined) settings.stream.service = patch.stream.service;
+    if (patch.stream.server !== undefined) settings.stream.server = patch.stream.server;
+    if (typeof patch.stream.key === 'string' && patch.stream.key.trim()) saveStreamKey(patch.stream.key.trim());
+    if (patch.stream.clearKey) saveStreamKey('');
+  }
+  writeJson('settings.json', settings);
+  if (needsRestart && engine) {
+    if (gpu) await engine.stopEngine();
+    await startEngine();
+  }
+  return { settings: publicSettings(), gpu, startError: engineStartError };
+});
+
+ipcMain.handle('record:start', async () => {
+  const ext = settings.recordFormat === 'mkv' ? 'mkv' : 'mp4';
+  const name = `Recording ${timestamp()}`;
+  const options = {
+    id: 'record',
+    container: ext,
+    encoder: settings.encoder,
+    bitrateKbps: settings.bitrateKbps,
+    audioBitrateKbps: settings.audioBitrateKbps,
+    tracks: settings.recordTracks.length ? settings.recordTracks : [0],
+  };
+  if (!settings.editableRecording) {
+    const file = path.join(settings.outputDir, `${name}.${ext}`);
+    await requireEngine().startOutput({ ...options, path: file });
+    return { file };
+  }
+  // Editable: everything in a folder of its own.
+  const { EditableRecording } = require('./editable-recording');
+  const folder = path.join(settings.outputDir, name);
+  const file = path.join(folder, `${name}.${ext}`);
+  const rec = new EditableRecording({
+    engine: requireEngine(),
+    folder,
+    file,
+    settings,
+    collection: lastEngineCollection,
+    audio: lastEngineAudio,
+    log: (what, details) => trace(what, details),
+  });
+  const skipped = await rec.start((stems) => requireEngine().startOutput({ ...options, path: file, stems }));
+  editable = rec;
+  trace('editable recording', { folder, stems: rec.stems.length, sources: rec.isos.length });
+  return { file, editable: { folder, stems: rec.stems.length, sources: rec.isos.map((i) => i.name), skipped } };
+});
+
+/** Finish the editable recording's own files and write its project (before the main file stops). */
+async function finishEditable() {
+  const rec = editable;
+  editable = null;
+  if (!rec) return null;
+  const names = Object.fromEntries((lastCollection?.scenes || []).map((sc) => [sc.id, sc.name]));
+  try {
+    await rec.stop(names);
+  } catch (err) {
+    logCrash('editable recording: project', String(err?.message || err));
+  }
+  return rec.folder;
+}
+
+ipcMain.handle('record:stop', async () => {
+  if (!engine) return null;
+  const folder = await finishEditable();
+  const file = await engine.stopOutput('record');
+  return folder ? { file, folder } : { file };
+});
+
+ipcMain.handle('stream:start', async () => {
+  const server = streamServer();
+  const key = loadStreamKey();
+  if (!server) throw new Error('Set your stream server in Settings → Stream.');
+  if (!key) throw new Error('Add your stream key in Settings → Stream.');
+  await requireEngine().startOutput({
+    id: 'stream',
+    url: `${server.replace(/\/+$/, '')}/${key}`,
+    encoder: settings.encoder,
+    bitrateKbps: settings.streamBitrateKbps,
+    audioBitrateKbps: settings.audioBitrateKbps,
+    tracks: streamTracks(),
+  });
+});
+
+/** The stream's audio: the live mix, plus Twitch's VOD track when it's on (sent as a second
+ *  audio track, the Enhanced RTMP multitrack layout Twitch and OBS 30.2+ use). */
+function streamTracks() {
+  const live = settings.streamTrack || 0;
+  const vod = Number.isInteger(settings.vodTrack) ? settings.vodTrack : -1;
+  const twitch = (settings.stream?.service || 'twitch') === 'twitch';
+  return twitch && vod >= 0 && vod !== live ? [live, vod] : [live];
+}
+
+ipcMain.handle('stream:stop', () => (engine ? engine.stopOutput('stream') : null));
+
+// --- Vertical canvas (Shorts / TikTok): its own stream and recording -------------------------
+const VERTICAL_SERVERS = { youtube: 'rtmp://a.rtmp.youtube.com/live2' };
+
+ipcMain.handle('vstream:start', async () => {
+  const v = settings.vertical;
+  const server = VERTICAL_SERVERS[v.service] || v.server.trim();
+  const key = unseal(v.keyEnc);
+  if (!server) throw new Error('Set the vertical stream server in Settings → Vertical.');
+  if (!key) throw new Error('Add the vertical stream key in Settings → Vertical.');
+  await requireEngine().startOutput({
+    id: 'stream-v',
+    url: `${server.replace(/\/+$/, '')}/${key}`,
+    encoder: settings.encoder,
+    bitrateKbps: v.bitrateKbps || 6000,
+    audioBitrateKbps: settings.audioBitrateKbps,
+    tracks: [settings.streamTrack || 0],
+    vertical: true,
+  });
+});
+ipcMain.handle('vstream:stop', () => (engine ? engine.stopOutput('stream-v') : null));
+
+ipcMain.handle('vrecord:start', async () => {
+  const ext = settings.recordFormat === 'mkv' ? 'mkv' : 'mp4';
+  const file = path.join(settings.outputDir, `Recording ${timestamp()} (vertical).${ext}`);
+  await requireEngine().startOutput({
+    id: 'record-v',
+    path: file,
+    container: ext,
+    encoder: settings.encoder,
+    bitrateKbps: settings.bitrateKbps,
+    audioBitrateKbps: settings.audioBitrateKbps,
+    tracks: settings.recordTracks.length ? settings.recordTracks : [0],
+    vertical: true,
+  });
+  return { file };
+});
+ipcMain.handle('vrecord:stop', () => (engine ? engine.stopOutput('record-v') : null));
+
+ipcMain.handle('shader:check', (_e, code) => (engine?.checkShader ? engine.checkShader(String(code || '')) : null));
+
+// Live bitrate change: applied to the running stream immediately and remembered for next time.
+ipcMain.handle('stream:set-bitrate', (_e, kbps) => {
+  const v = Math.round(Math.min(50000, Math.max(500, Number(kbps) || 0)));
+  settings.streamBitrateKbps = v;
+  writeJson('settings.json', settings);
+  if (engine && gpu) {
+    try {
+      engine.setOutputBitrate('stream', v);
+    } catch {
+      // not streaming: just saved for next time
+    }
+  }
+  return v;
+});
+
+ipcMain.handle('screenshot:save', () => {
+  const file = path.join(settings.outputDir, `Screenshot ${timestamp()}.png`);
+  return requireEngine().saveScreenshot(file);
+});
+
+ipcMain.handle('dialog:image', async () => {
+  const result = await dialog.showOpenDialog(win, {
+    title: 'Choose an image',
+    properties: ['openFile'],
+    filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'] }],
+  });
+  return result.canceled ? null : result.filePaths[0];
+});
+
+// File pickers for the Phase 1d sources. `kind` picks the filters; `multi` allows several.
+const FILE_KINDS = {
+  image: { title: 'Choose images', name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'] },
+  media: { title: 'Choose video or audio files', name: 'Media', extensions: ['mp4', 'mkv', 'mov', 'webm', 'avi', 'flv', 'm4v', 'gif', 'mp3', 'wav', 'ogg', 'flac', 'm4a', 'aac'] },
+  stinger: { title: 'Choose a stinger video', name: 'Video', extensions: ['webm', 'mov', 'mp4', 'mkv', 'avi'] },
+  html: { title: 'Choose a local web page', name: 'Web page', extensions: ['html', 'htm'] },
+  text: { title: 'Choose a text file', name: 'Text', extensions: ['txt'] },
+  sound: { title: 'Choose sounds for the soundboard', name: 'Sounds', extensions: ['mp3', 'wav', 'ogg', 'flac', 'm4a', 'aac', 'opus', 'webm'] },
+};
+ipcMain.handle('dialog:open', async (_e, kind, multi) => {
+  const k = FILE_KINDS[kind];
+  if (!k) return [];
+  const result = await dialog.showOpenDialog(win, {
+    title: k.title,
+    properties: multi ? ['openFile', 'multiSelections'] : ['openFile'],
+    filters: [{ name: k.name, extensions: k.extensions }, { name: 'All files', extensions: ['*'] }],
+  });
+  return result.canceled ? [] : result.filePaths;
+});
+
+ipcMain.handle('windows:list', async () => {
+  try {
+    return engine ? await engine.listWindows() : [];
+  } catch {
+    return [];
+  }
+});
+
+let fontCache = null;
+ipcMain.handle('fonts:list', () => {
+  if (!fontCache && engine) {
+    try {
+      fontCache = engine.listFonts();
+    } catch {
+      fontCache = [];
+    }
+  }
+  return fontCache || [];
+});
+
+ipcMain.handle('output:choose', async () => {
+  const result = await dialog.showOpenDialog(win, {
+    title: 'Choose where recordings and screenshots are saved',
+    defaultPath: settings.outputDir,
+    properties: ['openDirectory', 'createDirectory'],
+  });
+  if (!result.canceled && result.filePaths[0]) {
+    settings.outputDir = result.filePaths[0];
+    writeJson('settings.json', settings);
+  }
+  return settings.outputDir;
+});
+
+ipcMain.handle('output:open', () => shell.openPath(settings.outputDir));
+ipcMain.handle('output:reveal', (_e, file) => {
+  if (typeof file === 'string' && file) shell.showItemInFolder(file);
+});
+
+// ---------------------------------------------------------------------------
+// Updates (GitHub releases first, then the resrge.com mirror; installed builds only)
+// ---------------------------------------------------------------------------
+
+const pkg = require('../package.json');
+const { Updater } = require('./updater');
+
+const UPDATE_EVERY_MS = 6 * 60 * 60 * 1000;
+const updater = new Updater({ ...(pkg.updates || {}), version: pkg.version, build: pkg.buildStamp || '' });
+updater.on('state', (st) => {
+  if (win && !win.isDestroyed()) win.webContents.send('update:state', st);
+});
+
+/** True while recording or live: never restart for an update then. */
+function outputsBusy() {
+  if (!engine || !gpu) return false;
+  try {
+    const outputs = engine.getStatus().outputs || [];
+    return outputs.some((o) => !['stopped', 'error'].includes(o.state));
+  } catch {
+    return false;
+  }
+}
+
+ipcMain.handle('app:about', () => ({
+  version: pkg.version,
+  build: pkg.buildStamp || '',
+  packaged: app.isPackaged,
+  electron: process.versions.electron,
+  engine: engine ? engine.engineVersion() : null,
+}));
+ipcMain.handle('app:open-site', () => shell.openExternal('https://metrrstudio.com'));
+ipcMain.handle('update:state', () => updater.state);
+ipcMain.handle('update:check', () => updater.check().catch((err) => ({ status: 'error', error: err.message })));
+ipcMain.handle('update:install', () => {
+  if (outputsBusy()) return { ok: false, reason: 'Stop streaming and recording first, then restart to update.' };
+  if (!updater.installAndRestart()) return { ok: false, reason: 'The update isn’t ready yet.' };
+  // Quit normally so the engine finishes cleanly; the installer reopens Metrr when it's done.
+  setTimeout(() => app.quit(), 300);
+  return { ok: true };
+});
+
+function scheduleUpdateChecks() {
+  if (!app.isPackaged) return; // no update checks while developing
+  setTimeout(() => updater.check().catch(() => {}), 10_000);
+  setInterval(() => updater.check().catch(() => {}), UPDATE_EVERY_MS);
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+if (process.platform === 'win32') app.setAppUserModelId('com.resrge.metrrstudio');
+
+app.whenReady().then(async () => {
+  if (secondary) return;
+  migrateFromOldName();
+  const saved = readJson('settings.json', {});
+  settings = {
+    ...defaultSettings(),
+    ...saved,
+    stream: { ...defaultSettings().stream, ...(saved.stream || {}) },
+    remote: { ...defaultSettings().remote, ...(saved.remote || {}) },
+    vertical: { ...defaultSettings().vertical, ...(saved.vertical || {}) },
+    streamInfo: { ...defaultSettings().streamInfo, ...(saved.streamInfo || {}) },
+    features: saved.features && typeof saved.features === 'object' ? saved.features : {},
+  };
+  await startEngine();
+  createWindow();
+  startRemote();
+  scheduleUpdateChecks();
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Exit: one orderly shutdown, whatever starts it (the X, File → Exit, Ctrl+Q, an update).
+// Every step has a time limit; if something hangs, Metrr notes which step in app.log and ends
+// itself and its helpers anyway, so no Metrr process is ever left running.
+// ---------------------------------------------------------------------------
+
+let shuttingDown = false;
+let exitConfirmed = false;
+const SHUTDOWN_LIMIT_MS = 10_000;
+
+/** What's live right now, in words ("streaming", "recording"), for the exit question. */
+function liveOutputs() {
+  if (!engine || !gpu) return [];
+  try {
+    const busy = (engine.getStatus().outputs || []).filter((o) => !['stopped', 'error'].includes(o.state));
+    return [...new Set(busy.map((o) => (o.id === 'stream' ? 'streaming' : 'recording')))];
+  } catch {
+    return [];
+  }
+}
+
+/** Ask before ending a stream or recording. True if it's fine to exit. */
+async function confirmExit() {
+  if (exitConfirmed) return true;
+  const live = liveOutputs();
+  if (!live.length) return true;
+  const what = live.join(' and ');
+  const parent = win && !win.isDestroyed() ? win : undefined;
+  const { response } = await dialog.showMessageBox(parent, {
+    type: 'warning',
+    buttons: [`Stop ${what} and exit`, 'Cancel'],
+    defaultId: 1,
+    cancelId: 1,
+    title: 'Exit Metrr Studio',
+    message: `You're still ${what}.`,
+    detail: `Exiting stops it. ${live.includes('recording') ? 'The recording is finished properly first, so the file plays.' : ''}`.trim(),
+  });
+  return response === 0;
+}
+
+/** Start the exit (after asking, if live). */
+async function requestExit() {
+  if (shuttingDown) return;
+  if (!(await confirmExit())) return;
+  exitConfirmed = true;
+  shutdown();
+}
+
+function exitStep(id, label, state = 'run') {
+  trace('exit', { step: id, state });
+  if (win && !win.isDestroyed()) win.webContents.send('app:exit-step', { id, label, state });
+}
+
+/** Run one shutdown step with a time limit. Never throws. */
+async function step(id, label, ms, fn) {
+  exitStep(id, label);
+  const started = Date.now();
+  let timer;
+  const result = await Promise.race([
+    Promise.resolve()
+      .then(fn)
+      .then(() => 'done', (err) => {
+        logCrash(`exit: ${label} failed`, String(err?.message || err));
+        return 'error';
+      }),
+    new Promise((resolve) => (timer = setTimeout(() => resolve('timeout'), ms))),
+  ]);
+  clearTimeout(timer);
+  if (result === 'timeout') logCrash(`exit: ${label} didn't finish in ${ms / 1000}s`, 'skipped so Metrr still closes');
+  exitStep(id, label, result === 'done' ? 'done' : 'skip');
+  trace('exit step', { step: id, result, ms: Date.now() - started });
+}
+
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  writeInstance({ shuttingDownSince: Date.now() });
+  // The hard limit: whatever is stuck, Metrr is gone by then.
+  setTimeout(() => {
+    logCrash('exit: took too long', `forced after ${SHUTDOWN_LIMIT_MS / 1000}s`);
+    finalExit(1);
+  }, SHUTDOWN_LIMIT_MS).unref?.();
+  if (win && !win.isDestroyed()) win.webContents.send('app:exiting', { live: liveOutputs() });
+
+  // 1. Your scenes and settings are saved first, before anything can go wrong.
+  await step('save', 'Saving your scenes', 1500, () => flushRendererSave());
+  // 2. Recording and stream end properly (the engine finishes the file so it plays).
+  const live = liveOutputs();
+  if (live.length) {
+    await step('outputs', live.includes('recording') ? 'Finishing the recording' : 'Ending the stream', 6000, async () => {
+      await finishEditable();
+      const outputs = (engine.getStatus().outputs || []).filter((o) => !['stopped', 'error'].includes(o.state));
+      await Promise.all(outputs.map((o) => engine.stopOutput(o.id).catch(() => {})));
+    });
+  }
+  // 3. Helpers and the things that hold devices or the network.
+  await step('helpers', 'Stopping app audio, browser sources and chat', 2000, async () => {
+    globalShortcut.unregisterAll();
+    await remote?.stop();
+    twitchChat?.close();
+    browserSources.closeAll();
+    await appAudioHost?.stopAll(1500);
+  });
+  // 4. Cameras, captures, audio devices and the render thread.
+  if (engine && gpu) await step('engine', 'Turning off cameras, captures and audio', 5000, () => engine.stopEngine());
+  exitStep('bye', 'Closed', 'done');
+  finalExit(0);
+}
+
+/** Save what the window has, now (it normally saves a moment after each change). */
+function flushRendererSave() {
+  if (!win || win.isDestroyed()) return Promise.resolve();
+  return new Promise((resolve) => {
+    ipcMain.once('app:flushed', () => resolve());
+    win.webContents.send('app:flush');
+  });
+}
+
+/** End the process for real, taking any helper that's still around with it. */
+function finalExit(code) {
+  for (const pid of appAudioHost?.pids() || []) {
+    try {
+      process.kill(pid);
+    } catch {
+      /* already gone */
+    }
+  }
+  clearRunningMarker();
+  clearInstance();
+  app.exit(code);
+}
+
+app.on('before-quit', (event) => {
+  if (shuttingDown || secondary) return;
+  event.preventDefault();
+  requestExit();
+});
+
+app.on('window-all-closed', () => {
+  if (!secondary) requestExit();
+});
+
+ipcMain.handle('app:exit', () => requestExit());
+
+// ---------------------------------------------------------------------------
+// Remote control (see remote-server.js and docs/remote-api.md)
+// ---------------------------------------------------------------------------
+
+let remote = null;
+let remoteState = {};
+let remoteStateKey = '';
+let remoteSeq = 0;
+const remoteWaiting = new Map(); // request id -> resolve
+
+function startRemote() {
+  const { RemoteServer } = require('./remote-server');
+  remote = new RemoteServer({
+    info: { app: 'Metrr Studio', version: pkg.version, api: 1 },
+    state: () => remoteState,
+    log: (what, details) => trace(what, details),
+    // Commands are carried out by the window, which owns the scenes and the mixer.
+    handle: (cmd) =>
+      new Promise((resolve, reject) => {
+        if (!win || win.isDestroyed() || shuttingDown) return reject(new Error('Metrr is closing.'));
+        const id = ++remoteSeq;
+        const timer = setTimeout(() => {
+          remoteWaiting.delete(id);
+          reject(new Error('Metrr didn’t answer in time.'));
+        }, 8000);
+        remoteWaiting.set(id, (reply) => {
+          clearTimeout(timer);
+          if (reply.ok) resolve(reply.result);
+          else reject(new Error(reply.error || 'That didn’t work.'));
+        });
+        win.webContents.send('remote:command', { id, cmd });
+      }),
+  });
+  remote.configure(settings.remote).then(sendRemoteStatus);
+}
+
+function sendRemoteStatus() {
+  if (win && !win.isDestroyed() && remote) win.webContents.send('remote:status', remoteStatus());
+}
+function remoteStatus() {
+  const r = settings.remote;
+  const nets = r.lan
+    ? Object.values(require('node:os').networkInterfaces())
+        .flat()
+        .filter((n) => n && n.family === 'IPv4' && !n.internal)
+        .map((n) => n.address)
+    : [];
+  return { ...remote?.status, port: r.port, lan: r.lan, enabled: r.enabled, hasPassword: Boolean(r.password), addresses: ['127.0.0.1', ...nets] };
+}
+
+ipcMain.on('remote:reply', (_e, reply) => {
+  const done = remoteWaiting.get(reply?.id);
+  if (!done) return;
+  remoteWaiting.delete(reply.id);
+  done(reply);
+});
+ipcMain.on('remote:state', (_e, json) => {
+  if (typeof json !== 'string' || json === remoteStateKey) return;
+  remoteStateKey = json;
+  try {
+    remoteState = JSON.parse(json);
+  } catch {
+    return;
+  }
+  remote?.broadcast(remoteState);
+});
+ipcMain.handle('remote:get', () => ({ ...remoteStatus(), password: settings.remote.password }));
+ipcMain.handle('remote:configure', async (_e, patch) => {
+  const r = settings.remote;
+  if (typeof patch?.enabled === 'boolean') r.enabled = patch.enabled;
+  if (Number.isInteger(patch?.port) && patch.port >= 1024 && patch.port <= 65535) r.port = patch.port;
+  if (typeof patch?.lan === 'boolean') r.lan = patch.lan;
+  if (typeof patch?.password === 'string') r.password = patch.password.slice(0, 128);
+  if (r.enabled && !r.password) r.password = require('node:crypto').randomBytes(9).toString('base64url');
+  writeJson('settings.json', settings);
+  await remote?.configure(r);
+  sendRemoteStatus();
+  return { ...remoteStatus(), password: r.password };
+});
+ipcMain.handle('remote:install-streamdeck', async () => {
+  const { zipFolder } = require('./zip-folder');
+  const folder = path.join(__dirname, 'streamdeck', 'com.resrge.metrr.sdPlugin');
+  const dest = path.join(app.getPath('temp'), 'Metrr Studio.streamDeckPlugin');
+  zipFolder(folder, dest);
+  // Opening it hands it to the Stream Deck app, which installs it.
+  const err = await shell.openPath(dest);
+  if (err) {
+    shell.showItemInFolder(dest);
+    return { ok: false, error: 'Stream Deck software doesn’t seem to be installed. The plugin file is shown in its folder; double-click it once Stream Deck is installed.' };
+  }
+  return { ok: true };
+});

@@ -1,0 +1,9 @@
+# metrrstudio.com/updates: the installer and latest.json the app checks every 6 hours.
+# Always serve a fresh latest.json (a cached one would hide a new release).
+<Files "latest.json">
+  Header set Cache-Control "no-store, max-age=0"
+  Header set Access-Control-Allow-Origin "*"
+</Files>
+AddType application/json .json
+AddType application/vnd.microsoft.portable-executable .exe
+Options -Indexes

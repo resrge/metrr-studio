@@ -1,0 +1,13 @@
+html, body { margin: 0; padding: 0; background: #2d2d2d; color: #d8d8d8; font: 9pt "Segoe UI", -apple-system, sans-serif; }
+body { padding: 4px 8px 12px 0; }
+.row { display: flex; align-items: center; margin: 6px 0; }
+.row label { flex: 0 0 90px; text-align: right; padding-right: 10px; color: #969696; }
+.row input, .row select { flex: 1; min-width: 0; background: #3d3d3d; color: #d8d8d8; border: 0; border-radius: 3px; padding: 5px 6px; font: inherit; }
+.row input[type="checkbox"] { flex: 0 0 auto; }
+button { background: #3d3d3d; color: #d8d8d8; border: 1px solid #5a5a5a; border-radius: 3px; padding: 4px 10px; font: inherit; cursor: pointer; }
+button:hover { background: #4a4a4a; }
+.status { margin: 4px 0 8px 100px; padding: 5px 8px; border-radius: 4px; background: #3a2a2a; color: #ffb3b3; }
+.status.ok { background: #233a2e; color: #8fe0b5; }
+details { margin-top: 10px; }
+summary { margin-left: 100px; cursor: pointer; color: #969696; }
+.hint { margin: 2px 0 6px 100px; color: #8a8a8a; font-size: 8pt; }

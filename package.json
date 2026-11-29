@@ -1,0 +1,60 @@
+{
+  "name": "metrr-studio",
+  "productName": "Metrr Studio",
+  "version": "0.15.2",
+  "buildStamp": "20261129",
+  "description": "Streaming and recording studio with its own native engine.",
+  "private": true,
+  "main": "app/main.js",
+  "author": "resrge",
+  "license": "GPL-2.0-or-later",
+  "homepage": "https://metrrstudio.com",
+  "repository": "github:resrge/metrr-studio",
+  "updates": {
+    "owner": "resrge",
+    "repo": "metrr-studio",
+    "mirror": "https://metrrstudio.com/updates/latest.json"
+  },
+  "scripts": {
+    "setup:ffmpeg": "node scripts/setup-ffmpeg.js",
+    "build:engine": "node scripts/build-engine.js",
+    "build:engine:debug": "node scripts/build-engine.js --debug",
+    "start": "electron .",
+    "dev": "node scripts/build-engine.js && electron .",
+    "test": "node test/version.test.js && node test/vault.test.js && node test/obs-import.test.js && node test/widgets.test.js && node test/chat.test.js && node test/remote.test.js && node test/effects.test.js && node test/stream-info.test.js && node test/kick-helper.test.js && node test/hotkeys.test.js",
+    "pack": "node scripts/build-engine.js && electron-builder --win --x64 --dir && node scripts/set-exe-info.js"
+  },
+  "devDependencies": {
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
+    "rcedit": "^4.0.1"
+  },
+  "build": {
+    "appId": "com.resrge.metrrstudio",
+    "productName": "Metrr Studio",
+    "executableName": "MetrrStudio",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "app/**",
+      "assets/icon.png",
+      "assets/icon.ico",
+      "engine/engine.node",
+      "engine/*.dll",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "engine/**"
+    ],
+    "win": {
+      "target": "dir",
+      "icon": "assets/icon.ico",
+      "signAndEditExecutable": false
+    },
+    "linux": {
+      "target": "dir",
+      "icon": "assets/icon.png"
+    }
+  }
+}

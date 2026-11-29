@@ -1,0 +1,24 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Metrr Studio</title>
+    <link rel="stylesheet" href="pi.css" />
+  </head>
+  <body>
+    <div class="status" id="status">Connecting to Metrr…</div>
+
+    <div id="fields"></div>
+
+    <details id="conn">
+      <summary>Connection</summary>
+      <div class="row"><label for="password">Password</label><input id="password" type="password" placeholder="From Metrr → Settings → Remote" /></div>
+      <div class="row"><label for="port">Port</label><input id="port" type="number" min="1024" max="65535" /></div>
+      <div class="row"><label for="host">Computer</label><input id="host" type="text" placeholder="127.0.0.1 (this PC)" /></div>
+      <div class="row"><label></label><button id="save">Connect</button></div>
+    </details>
+
+    <script src="pi.js"></script>
+  </body>
+</html>
