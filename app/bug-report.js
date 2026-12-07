@@ -81,7 +81,7 @@ async function buildReport({ app, screen, settings, collection, gpu, engineError
 
   add('Metrr', app.getVersion());
   add('Electron', `${process.versions.electron} (Chrome ${process.versions.chrome})`);
-  add('System', `${process.platform === 'win32' ? 'Windows' : process.platform} ${os.release()} ${os.arch()}`);
+  add('System', process.platform === 'darwin' ? `macOS ${process.getSystemVersion?.() || os.release()} ${os.arch()}` : `${process.platform === 'win32' ? 'Windows' : process.platform} ${os.release()} ${os.arch()}`);
   const cpus = os.cpus();
   add('CPU', `${(cpus[0]?.model || 'unknown').trim()} · ${cpus.length} threads`);
   add('Memory', `${Math.round(os.totalmem() / 2 ** 30)} GB (${Math.round(os.freemem() / 2 ** 30)} GB free)`);

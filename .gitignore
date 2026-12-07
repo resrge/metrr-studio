@@ -2,6 +2,7 @@ node_modules/
 engine/target/
 engine/engine.node
 engine/*.dll
+engine/*.dylib
 third_party/
 out/
 dist/

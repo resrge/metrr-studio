@@ -115,6 +115,8 @@ function orderGpus(gpus, adapter) {
 
 /** Windows build ("10.0.22631" → 22631) and a friendly name. */
 function systemOf(release = os.release(), platform = process.platform, arch = process.arch) {
+  // macOS: Electron knows the real version ("15.7.7"); os.release() is the Darwin kernel's.
+  if (platform === 'darwin' && typeof process.getSystemVersion === 'function' && release === os.release()) release = process.getSystemVersion();
   const parts = String(release).split('.');
   const build = Number(parts[2]) || 0;
   const win = platform === 'win32';

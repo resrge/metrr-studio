@@ -1,6 +1,6 @@
 [package]
 name = "metrr_vcam"
-version = "0.20.1"
+version = "0.21.0"
 edition = "2021"
 description = "Metrr Virtual Camera: a Media Foundation camera source (Windows 11) fed by Metrr Studio"
 license = "GPL-2.0-or-later"

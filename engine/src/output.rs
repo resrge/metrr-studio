@@ -138,8 +138,10 @@ pub struct EncoderInfo {
     pub available: bool,
 }
 
-/// (encoder id, display name). "x264" means "software" for every codec.
-const VIDEO_ENCODERS: [(&str, &str); 4] = [("nvenc", "NVIDIA NVENC"), ("amf", "AMD AMF"), ("qsv", "Intel QuickSync"), ("x264", "Software")];
+/// (encoder id, display name). "x264" means "software" for every codec. "vt" is Apple's
+/// VideoToolbox (macOS: the Mac's own hardware encoder, Intel or Apple silicon).
+const VIDEO_ENCODERS: [(&str, &str); 5] =
+    [("nvenc", "NVIDIA NVENC"), ("amf", "AMD AMF"), ("qsv", "Intel QuickSync"), ("vt", "Apple VideoToolbox"), ("x264", "Software")];
 pub const CODECS: [&str; 3] = ["h264", "hevc", "av1"];
 
 fn ff_name(id: &str, codec: &str) -> Option<&'static str> {
@@ -147,16 +149,28 @@ fn ff_name(id: &str, codec: &str) -> Option<&'static str> {
         ("h264", "nvenc") => "h264_nvenc",
         ("h264", "amf") => "h264_amf",
         ("h264", "qsv") => "h264_qsv",
+        ("h264", "vt") => "h264_videotoolbox",
         ("h264", "x264") => "libx264",
         ("hevc", "nvenc") => "hevc_nvenc",
         ("hevc", "amf") => "hevc_amf",
         ("hevc", "qsv") => "hevc_qsv",
+        ("hevc", "vt") => "hevc_videotoolbox",
         ("hevc", "x264") => "libx265",
         ("av1", "nvenc") => "av1_nvenc",
         ("av1", "amf") => "av1_amf",
         ("av1", "qsv") => "av1_qsv",
         ("av1", "x264") => "libsvtav1",
         _ => return None,
+    })
+}
+
+/// The encoders this kind of computer can have: VideoToolbox only on a Mac, the GPU makers' encoders
+/// (NVENC, AMF, QuickSync) only on Windows / Linux. Software everywhere.
+fn platform_encoders() -> impl Iterator<Item = (&'static str, &'static str)> {
+    VIDEO_ENCODERS.into_iter().filter(|(id, _)| match *id {
+        "vt" => cfg!(target_os = "macos"),
+        "nvenc" | "amf" | "qsv" => !cfg!(target_os = "macos"),
+        _ => true,
     })
 }
 
@@ -203,6 +217,14 @@ fn encoder_options(id: &str, codec: &str, stream: bool, preset: &str, profile_wa
         }
         "qsv" => {
             o.set("preset", "medium");
+            if let Some(p) = profile {
+                o.set("profile", p);
+            }
+        }
+        "vt" => {
+            // Hardware only: a silent fallback to Apple's software encoder can't keep up live.
+            o.set("allow_sw", "0");
+            o.set("realtime", "1");
             if let Some(p) = profile {
                 o.set("profile", p);
             }
@@ -274,7 +296,7 @@ fn open_video(id: &'static str, cfg: &OutputConfig, global_header: bool) -> Resu
 /// Open the configured encoder, or the first one that works when set to "auto".
 fn open_video_any(cfg: &OutputConfig, global_header: bool) -> Result<VideoEnc, String> {
     let ids: Vec<&'static str> = if cfg.encoder == "auto" {
-        VIDEO_ENCODERS.iter().map(|e| e.0).collect()
+        platform_encoders().map(|e| e.0).collect()
     } else {
         VIDEO_ENCODERS.iter().map(|e| e.0).filter(|id| *id == cfg.encoder).collect()
     };
@@ -310,7 +332,7 @@ pub fn list_encoders() -> Vec<EncoderInfo> {
                     segment_seconds: 0,
                     renditions: Vec::new(), vertical_size: (0, 0), keyint_sec: 0, b_frames: None, preset: String::new(), profile: String::new(),
                 };
-                for (id, name) in VIDEO_ENCODERS {
+                for (id, name) in platform_encoders() {
                     out.push(EncoderInfo { id, name, codec, available: open_video(id, &probe, false).is_ok() });
                 }
             }

@@ -126,6 +126,8 @@ const AUDIO_KINDS = {
   pulse_input_capture: 'input',
   pulse_output_capture: 'output',
   wasapi_process_output_capture: 'app',
+  // OBS on macOS: ScreenCaptureKit audio (desktop audio; an app's audio becomes desktop audio too).
+  sck_audio_capture: 'output',
 };
 
 /** OBS audio filters → Metrr's filter chain (unsupported ones are reported). */
@@ -370,6 +372,19 @@ function convertObs(obs, env) {
         return { source: textSource(src, s, true) };
       case 'monitor_capture':
         return { source: { type: 'display', displayIndex: (env.displays?.[s.monitor ?? 0] || env.displays?.[0])?.index ?? 1 } };
+      // OBS on macOS: "macOS Screen Capture" (ScreenCaptureKit) and the older "Display Capture".
+      case 'screen_capture':
+      case 'display_capture':
+        if (s.type === 1 || s.type === 2) report.notes.push(`“${src.name}”: OBS captured a window or app here; it became a display capture. Switch it to Window capture in its properties.`);
+        return { source: { type: 'display', displayIndex: (env.displays?.[s.display ?? 0] || env.displays?.[0])?.index ?? 1 } };
+      // OBS on macOS: "Video Capture Device" (cameras and capture cards). Its device id is the
+      // same AVFoundation id Metrr uses.
+      case 'av_capture_input':
+      case 'macos_avcapture': {
+        const cam = env.cameras?.find((c) => c.id === s.device) || env.cameras?.find((c) => s.device_name && c.name === s.device_name);
+        if (!cam) report.notes.push(`“${src.name}”: the camera “${s.device_name || 'unknown'}” isn’t connected; pick one in its properties.`);
+        return { source: { type: 'camera', device: cam?.id || '', width: 1920, height: 1080, fps: 30, deactivateWhenHidden: true } };
+      }
       case 'window_capture': {
         const w = parseWindowSpec(s.window);
         return { source: { type: 'window', title: w.title, process: w.process, cursor: s.cursor !== false }, appAudio: s.capture_audio ? w.process : '' };

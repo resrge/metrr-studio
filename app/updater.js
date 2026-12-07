@@ -1,9 +1,12 @@
 // Metrr Studio updater: checks the resrge GitHub releases first, then the metrrstudio.com mirror,
-// downloads the new Inno Setup installer in the background, and installs it when the
-// user clicks "Restart to update".
+// downloads the new version in the background, and installs it when the user clicks
+// "Restart to update".
 //
-// GitHub release:  tag "v0.2.0", asset "MetrrStudio-Setup-0.6.0-build20261201.exe"
-//                  (+ optional "latest.json" asset with the sha256)
+// Windows: GitHub asset "MetrrStudio-Setup-0.6.0-build20261201.exe" (Inno Setup installer),
+//          + optional "latest.json" asset with the sha256. Mirror: updates/latest.json.
+// macOS:   GitHub asset "MetrrStudio-0.21.0-build20261207-mac-x64.zip" (or -arm64: the app,
+//          zipped), checked against GitHub's sha256. Mirror: updates/latest-mac-x64.json (-arm64).
+//          The new app replaces the old one in place and is reopened.
 // Mirror JSON:     { "version": "0.2.0", "build": "20261101", "url": "https://…/MetrrStudio-Setup-….exe",
 //                    "sha256": "…", "notes": "…" }
 
@@ -17,7 +20,10 @@ const { spawn } = require('child_process');
 const { isNewer } = require('./version');
 
 const UA = { 'User-Agent': 'MetrrStudio-Updater', 'Cache-Control': 'no-cache' };
-const SETUP_RE = /^MetrrStudio-Setup-.*\.exe$/i;
+const MAC = process.platform === 'darwin';
+/** The asset this computer installs from. */
+const SETUP_RE = MAC ? new RegExp(`^MetrrStudio-.*-mac-${process.arch}\\.zip$`, 'i') : /^MetrrStudio-Setup-.*\.exe$/i;
+const SETUP_WHAT = MAC ? `Mac (${process.arch === 'arm64' ? 'Apple silicon' : 'Intel'}) download` : 'MetrrStudio-Setup .exe';
 
 class Updater extends EventEmitter {
   constructor({ owner, repo, mirror, version, build }) {
@@ -81,11 +87,12 @@ class Updater extends EventEmitter {
     const buildOf = a => (a.name.match(/build(\d{8})/i) || [])[1] || '';
     const asset = (rel.assets || []).filter(a => SETUP_RE.test(a.name))
       .sort((a, b) => buildOf(b).localeCompare(buildOf(a)))[0];
-    if (!asset) throw Object.assign(new Error('GitHub release has no MetrrStudio-Setup .exe'), { answered: true });
+    if (!asset) throw Object.assign(new Error(`GitHub release has no ${SETUP_WHAT}`), { answered: true });
 
     let sha256 = typeof asset.digest === 'string' && asset.digest.startsWith('sha256:') ? asset.digest.slice(7) : null;
     let build = buildOf(asset);
-    const manifest = (rel.assets || []).find(a => a.name === 'latest.json');
+    // latest.json describes the Windows installer; Macs go by GitHub's own checksum.
+    const manifest = MAC ? null : (rel.assets || []).find(a => a.name === 'latest.json');
     if (manifest && (!sha256 || !build)) {
       try {
         const m = await this.getJSON(manifest.browser_download_url);
@@ -103,9 +110,16 @@ class Updater extends EventEmitter {
     };
   }
 
-  async fromMirror() {
+  /** The mirror file for this computer: latest.json (Windows) or latest-mac-<arch>.json. */
+  mirrorUrl() {
     if (!this.cfg.mirror) return null;
-    const m = await this.getJSON(this.cfg.mirror);
+    return MAC ? this.cfg.mirror.replace(/latest\.json$/, `latest-mac-${process.arch}.json`) : this.cfg.mirror;
+  }
+
+  async fromMirror() {
+    const mirror = this.mirrorUrl();
+    if (!mirror) return null;
+    const m = await this.getJSON(mirror);
     if (!m.version || !m.url) throw Object.assign(new Error('latest.json is missing version or url'), { answered: true });
     return {
       version: String(m.version).replace(/^v/i, ''),
@@ -191,6 +205,7 @@ class Updater extends EventEmitter {
    */
   async installAndRestart(markerFile) {
     if (this.state.status !== 'ready' || !this.state.file) return false;
+    if (MAC) return this.installMac(markerFile);
     const file = this.state.file;
     const log = path.join(path.dirname(file), 'install.log');
     const args = ['/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/RELAUNCH', `/LOG=${log}`];
@@ -230,4 +245,68 @@ class Updater extends EventEmitter {
   }
 }
 
-module.exports = { Updater, isNewer };
+/** The .app this Metrr runs from ("/Applications/Metrr Studio.app"), or null. */
+function appBundleOf(execPath = process.execPath) {
+  // macOS paths, even when the tests run on Windows.
+  const bundle = path.posix.resolve(execPath, '..', '..', '..');
+  return bundle.endsWith('.app') ? bundle : null;
+}
+
+/**
+ * macOS: unzip the new app next to the download, then hand over to a small script that waits
+ * for this Metrr to quit, swaps the new app in (the old one comes back if the swap fails) and
+ * opens it. The download didn't come through a browser, so macOS doesn't quarantine it.
+ */
+Updater.prototype.installMac = async function installMac(markerFile) {
+  const file = this.state.file;
+  const fail = async (error) => {
+    if (markerFile) await fsp.rm(markerFile, { force: true }).catch(() => {});
+    this.setState({ status: 'error', reason: 'install', error });
+    return false;
+  };
+  const target = appBundleOf();
+  if (!target) return fail('Couldn’t tell where Metrr Studio is installed. Download the new version from metrrstudio.com.');
+  try {
+    await fsp.access(path.dirname(target), fs.constants.W_OK);
+  } catch {
+    return fail(`Metrr can’t replace itself in ${path.dirname(target)}. Download the new version from metrrstudio.com and drag it to Applications.`);
+  }
+  const dir = path.join(path.dirname(file), 'unpacked');
+  await fsp.rm(dir, { recursive: true, force: true });
+  await fsp.mkdir(dir, { recursive: true });
+  const unzipped = await new Promise((resolve) => {
+    const child = spawn('/usr/bin/ditto', ['-x', '-k', file, dir], { stdio: 'ignore' });
+    child.once('error', () => resolve(false));
+    child.once('exit', (code) => resolve(code === 0));
+  });
+  const fresh = unzipped ? (await fsp.readdir(dir)).find((n) => n.endsWith('.app')) : null;
+  if (!fresh) return fail('The downloaded update couldn’t be unpacked.');
+
+  const log = path.join(path.dirname(file), 'install.log');
+  const script = path.join(path.dirname(file), 'install.sh');
+  const q = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
+  await fsp.writeFile(script, [
+    '#!/bin/sh',
+    `PID=${process.pid}; APP=${q(target)}; NEW=${q(path.join(dir, fresh))}`,
+    'exec >' + q(log) + ' 2>&1',
+    'n=0; while kill -0 "$PID" 2>/dev/null && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done',
+    'rm -rf "$APP.old"',
+    'if mv "$APP" "$APP.old" && mv "$NEW" "$APP"; then rm -rf "$APP.old"; echo installed; else echo "swap failed"; [ -d "$APP" ] || mv "$APP.old" "$APP"; fi',
+    'xattr -dr com.apple.quarantine "$APP" 2>/dev/null',
+    'open "$APP"',
+    '',
+  ].join('\n'), { mode: 0o755 });
+  try {
+    if (markerFile) {
+      await fsp.writeFile(markerFile, JSON.stringify({ from: this.current.version, to: this.state.update?.version || '', toBuild: this.state.update?.build || '', log, at: Date.now() }));
+    }
+  } catch { /* the marker is only for the message after the update */ }
+  const started = await new Promise((resolve) => {
+    const child = spawn('/bin/sh', [script], { detached: true, stdio: 'ignore' });
+    child.once('spawn', () => { child.unref(); resolve(true); });
+    child.once('error', () => resolve(false));
+  });
+  return started || fail('Couldn’t start the update. Download the new version from metrrstudio.com.');
+};
+
+module.exports = { Updater, isNewer, appBundleOf };

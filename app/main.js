@@ -1,5 +1,5 @@
 // Main process: owns the native engine, settings, the scene collection file, and IPC.
-const { app, BrowserWindow, ipcMain, dialog, shell, safeStorage, crashReporter, nativeImage, globalShortcut, screen, net } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, safeStorage, crashReporter, nativeImage, globalShortcut, screen, net, Menu } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 
@@ -743,7 +743,8 @@ const safeCall = (fn, fallback) => {
   }
 };
 
-ipcMain.handle('import:obs-list', () => obsImport.findObsCollections(process.env.APPDATA || path.join(os.homedir(), '.config')));
+// OBS keeps its scene collections in %APPDATA% (Windows), ~/Library/Application Support (macOS).
+ipcMain.handle('import:obs-list', () => obsImport.findObsCollections(app.getPath('appData')));
 ipcMain.handle('import:obs-browse', async () => {
   const result = await dialog.showOpenDialog(win, {
     title: 'Choose an OBS scene collection (.json)',
@@ -1545,10 +1546,18 @@ ipcMain.handle('replay:save', async () => {
   return { file: saved, cutline };
 });
 
-/** Cutline's .exe: the one set in Settings, or where its installer puts it. */
+/** Cutline's program: the one set in Settings, or where its installer puts it. */
 function cutlineExe() {
-  const set = settings.replay.cutlinePath;
-  const guesses = [set, process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'Cutline', 'Cutline.exe'), process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'Cutline', 'Cutline.exe')].filter(Boolean);
+  let set = settings.replay.cutlinePath;
+  // A picked Cutline.app means the program inside it.
+  if (set && process.platform === 'darwin' && set.endsWith('.app')) set = path.join(set, 'Contents', 'MacOS', 'Cutline');
+  const guesses = [
+    set,
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'Cutline', 'Cutline.exe'),
+    process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'Cutline', 'Cutline.exe'),
+    process.platform === 'darwin' && '/Applications/Cutline.app/Contents/MacOS/Cutline',
+    process.platform === 'darwin' && path.join(os.homedir(), 'Applications', 'Cutline.app', 'Contents', 'MacOS', 'Cutline'),
+  ].filter(Boolean);
   return guesses.find((p) => fs.existsSync(p)) || null;
 }
 function openInCutline(file) {
@@ -1654,7 +1663,7 @@ const FILE_KINDS = {
   text: { title: 'Choose a text file', name: 'Text', extensions: ['txt'] },
   sound: { title: 'Choose sounds for the soundboard', name: 'Sounds', extensions: ['mp3', 'wav', 'ogg', 'flac', 'm4a', 'aac', 'opus', 'webm'] },
   recording: { title: 'Choose recordings to turn into MP4', name: 'MKV recordings', extensions: ['mkv'] },
-  cutline: { title: 'Find Cutline.exe', name: 'Cutline', extensions: ['exe'] },
+  cutline: process.platform === 'darwin' ? { title: 'Find Cutline', name: 'Cutline', extensions: ['app'] } : { title: 'Find Cutline.exe', name: 'Cutline', extensions: ['exe'] },
   alertImage: { title: 'Choose an image, GIF or video for the alert', name: 'Images and videos', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'webm', 'mp4'] },
 };
 ipcMain.handle('dialog:open', async (_e, kind, multi) => {
@@ -1834,6 +1843,49 @@ function scheduleUpdateChecks() {
 // ---------------------------------------------------------------------------
 
 if (process.platform === 'win32') app.setAppUserModelId('com.resrge.metrrstudio');
+
+// macOS: the menu bar. Edit is what makes Cmd+C / Cmd+V / Cmd+Z work in text fields; there's no
+// View menu, so Cmd+R can't reload the studio in the middle of a stream. Quitting goes through
+// the same orderly shutdown as the window's X (before-quit below).
+if (process.platform === 'darwin') {
+  app.whenReady().then(() => {
+    // In a text box: the normal edit command. Anywhere else: the studio's own shortcut (undo the
+    // scene change, copy the selected item…), sent to the page as that key.
+    const edit = (label, accelerator, command, key, shift = false) => ({
+      label,
+      accelerator,
+      click: async () => {
+        const wc = BrowserWindow.getFocusedWindow()?.webContents;
+        if (!wc) return;
+        let typing = true;
+        try {
+          typing = await wc.executeJavaScript(`Boolean(document.activeElement?.closest?.('input, textarea, select, [contenteditable="true"]'))`);
+        } catch {
+          /* a page that can't answer: treat it as text */
+        }
+        if (typing || !key) wc[command]();
+        else wc.send('menu:key', { key, shift });
+      },
+    });
+    Menu.setApplicationMenu(Menu.buildFromTemplate([
+      { role: 'appMenu' },
+      {
+        label: 'Edit',
+        submenu: [
+          edit('Undo', 'CmdOrCtrl+Z', 'undo', 'z'),
+          edit('Redo', 'Shift+CmdOrCtrl+Z', 'redo', 'z', true),
+          { type: 'separator' },
+          edit('Cut', 'CmdOrCtrl+X', 'cut', null),
+          edit('Copy', 'CmdOrCtrl+C', 'copy', 'c'),
+          edit('Paste', 'CmdOrCtrl+V', 'paste', 'v'),
+          edit('Select All', 'CmdOrCtrl+A', 'selectAll', null),
+        ],
+      },
+      { role: 'windowMenu' },
+      { role: 'help', submenu: [{ label: 'metrrstudio.com', click: () => shell.openExternal('https://metrrstudio.com') }] },
+    ]));
+  });
+}
 
 app.whenReady().then(async () => {
   if (secondary) return;

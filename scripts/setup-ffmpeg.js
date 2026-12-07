@@ -6,8 +6,8 @@
 //   node scripts/setup-ffmpeg.js          download if missing
 //   node scripts/setup-ffmpeg.js --force  download again
 //
-// On macOS/Linux the engine uses the system FFmpeg instead (brew install ffmpeg /
-// apt install libavcodec-dev libavformat-dev libavutil-dev), so this script does nothing there.
+// On macOS, scripts/build-ffmpeg-mac.sh builds FFmpeg instead; on Linux the engine uses the system FFmpeg (
+// apt install libavcodec-dev libavformat-dev libavutil-dev). This script does nothing there.
 
 const fs = require('node:fs');
 const path = require('node:path');

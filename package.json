@@ -1,8 +1,8 @@
 {
   "name": "metrr-studio",
   "productName": "Metrr Studio",
-  "version": "0.20.1",
-  "buildStamp": "20261206",
+  "version": "0.21.0",
+  "buildStamp": "20261207",
   "description": "Streaming and recording studio with its own native engine.",
   "private": true,
   "main": "app/main.js",
@@ -21,8 +21,9 @@
     "build:engine:debug": "node scripts/build-engine.js --debug",
     "start": "electron .",
     "dev": "node scripts/build-engine.js && electron .",
-    "test": "node test/version.test.js && node test/vault.test.js && node test/obs-import.test.js && node test/widgets.test.js && node test/chat.test.js && node test/remote.test.js && node test/effects.test.js && node test/stream-info.test.js && node test/kick-helper.test.js && node test/hotkeys.test.js && node test/editable-vertical.test.js && node test/community.test.js && node test/setup-recommend.test.js && node test/kick-chat.test.js && node test/enhanced-broadcasting.test.js && node test/editable-live.test.js",
-    "pack": "node scripts/build-engine.js && electron-builder --win --x64 --dir && node scripts/set-exe-info.js"
+    "test": "node test/version.test.js && node test/vault.test.js && node test/obs-import.test.js && node test/widgets.test.js && node test/chat.test.js && node test/remote.test.js && node test/effects.test.js && node test/stream-info.test.js && node test/kick-helper.test.js && node test/hotkeys.test.js && node test/editable-vertical.test.js && node test/community.test.js && node test/setup-recommend.test.js && node test/kick-chat.test.js && node test/enhanced-broadcasting.test.js && node test/editable-live.test.js && node test/mac.test.js",
+    "pack": "node scripts/build-engine.js && electron-builder --win --x64 --dir && node scripts/set-exe-info.js",
+    "pack:mac": "sh scripts/build-mac.sh --skip-tests"
   },
   "devDependencies": {
     "electron": "^45.5.0",
@@ -42,6 +43,7 @@
       "assets/icon.ico",
       "engine/engine.node",
       "engine/*.dll",
+      "engine/*.dylib",
       "package.json"
     ],
     "asarUnpack": [
@@ -55,6 +57,30 @@
     "linux": {
       "target": "dir",
       "icon": "assets/icon.png"
+    },
+    "afterPack": "scripts/mac-adhoc-sign.js",
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "icon": "assets/icon.png",
+      "category": "public.app-category.video",
+      "minimumSystemVersion": "14.2",
+      "identity": null,
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "artifactName": "MetrrStudio-${version}-build${env.METRR_BUILD}-mac-${arch}.${ext}",
+      "extendInfo": {
+        "NSCameraUsageDescription": "Metrr Studio shows your cameras and capture cards in your scenes.",
+        "NSMicrophoneUsageDescription": "Metrr Studio records and streams your microphone.",
+        "NSAudioCaptureUsageDescription": "Metrr Studio records and streams your desktop and app audio.",
+        "LSApplicationCategoryType": "public.app-category.video"
+      }
+    },
+    "dmg": {
+      "title": "Metrr Studio",
+      "artifactName": "MetrrStudio-${version}-build${env.METRR_BUILD}-mac-${arch}.${ext}"
     }
   }
 }

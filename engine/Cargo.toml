@@ -1,6 +1,6 @@
 [package]
 name = "engine"
-version = "0.20.1"
+version = "0.21.0"
 edition = "2021"
 description = "Metrr Studio native capture / compositing / effects / encoding engine"
 license = "GPL-2.0-or-later"
@@ -27,6 +27,23 @@ nnnoiseless = { version = "0.5", default-features = false }
 windows-capture = "2.0.1"
 windows-core = "0.62"
 windows = { version = "0.62", features = ["Win32_System_WinRT", "Win32_System_Com", "Win32_Media_MediaFoundation", "Win32_Foundation", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_Security", "Win32_Devices_FunctionDiscovery", "Win32_UI_Shell_PropertiesSystem", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_Devices_Properties"] }
+
+# macOS 14.2+: ScreenCaptureKit (screens, windows), AVFoundation (cameras, capture cards),
+# Core Audio process taps (app audio). VideoToolbox comes through FFmpeg.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", features = ["exception"] }
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSDictionary", "NSError", "NSString", "NSValue", "NSUUID", "NSObject"] }
+objc2-core-foundation = { version = "0.3", features = ["CFArray", "CFDictionary", "CFString", "CFCGTypes"] }
+objc2-core-graphics = { version = "0.3", features = ["CGDirectDisplay", "CGDisplayConfiguration", "CGWindow", "CGError"] }
+objc2-core-media = { version = "0.3", features = ["CMSampleBuffer", "CMTime", "CMFormatDescription"] }
+objc2-core-video = { version = "0.3", features = ["CVPixelBuffer", "CVImageBuffer", "CVBuffer", "CVBase", "CVReturn"] }
+objc2-screen-capture-kit = "0.3"
+objc2-av-foundation = { version = "0.3", features = ["AVCaptureDevice", "AVCaptureInput", "AVCaptureOutputBase", "AVCaptureSession", "AVCaptureSessionPreset", "AVCaptureVideoDataOutput", "AVMediaFormat", "objc2-core-media", "block2", "dispatch2"] }
+objc2-core-audio = "0.3"
+objc2-core-audio-types = "0.3"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSWorkspace", "NSRunningApplication"] }
 
 [build-dependencies]
 napi-build = "2"

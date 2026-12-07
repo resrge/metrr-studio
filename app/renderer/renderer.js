@@ -3352,14 +3352,24 @@ function audioChanged({ render = true } = {}) {
   if (render) renderMixer();
 }
 
-const appLabel = (process) => process.replace(/\.exe$/i, '');
+/** How an app reads in the mixer: "Spotify.exe" → "Spotify"; on macOS apps are stored by bundle
+ * id ("com.spotify.client"), shown by their name. */
+const appLabel = (process) => {
+  if (/\.exe$/i.test(process) || !/^[\w-]+(\.[\w-]+)+$/.test(process)) return process.replace(/\.exe$/i, '');
+  const known = (state.audioApps || []).find((a) => a.process.toLowerCase() === process.toLowerCase());
+  if (known?.title) return known.title;
+  // Not running: guess from the id ("com.spotify.client" → "Spotify").
+  const parts = process.split('.').filter((p) => !/^(client|app|desktop|mac|macos|osx|xos|stable)$/i.test(p));
+  const name = parts[parts.length - 1] || process;
+  return name.charAt(0).toUpperCase() + name.slice(1);
+};
 
 function deviceOptions(a) {
   if (a.kind === 'app') {
     const apps = state.audioApps || [];
     const opts = a.device ? [] : [{ value: '', label: 'Choose an app…' }];
     for (const app of apps) {
-      const title = app.title && app.title !== app.process ? ` — ${app.title}` : '';
+      const title = app.title && app.title !== app.process && app.title !== appLabel(app.process) ? ` — ${app.title}` : '';
       opts.push({ value: app.process, label: `${appLabel(app.process)}${title}${app.hasAudio ? '  ♪' : ''}` });
     }
     if (a.device && !apps.some((x) => x.process.toLowerCase() === a.device.toLowerCase())) {
@@ -5766,6 +5776,11 @@ function applyEngineInfo(gpu, startError) {
 
 (async function init() {
   const info = await window.studio.init();
+  // CSS and labels that differ by system (macOS: no virtual camera yet, ⌘ instead of Ctrl).
+  document.body.dataset.platform = info.platform;
+  if (info.platform === 'darwin') {
+    for (const el of document.querySelectorAll('[title*="Ctrl+"]')) el.title = el.title.replace(/Ctrl\+(?=[ZYQCVD])/g, '⌘');
+  }
   state.settings = info.settings;
   state.crashedLastTime = Boolean(info.crashedLastTime);
   state.displays = info.displays || [];

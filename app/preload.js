@@ -175,3 +175,11 @@ contextBridge.exposeInMainWorld('studio', {
     return () => ipcRenderer.removeListener('preview:frame', listener);
   },
 });
+
+// macOS menu bar: Edit → Undo / Copy / Paste… outside a text box act like the same keys pressed in
+// the studio (undo the scene change, copy the selected item…), so one set of shortcuts serves both.
+ipcRenderer.on('menu:key', (_e, { key, shift }) => {
+  const target = document.activeElement || document.body;
+  target.dispatchEvent(new KeyboardEvent('keydown', { key, code: `Key${key.toUpperCase()}`, metaKey: true, shiftKey: Boolean(shift), bubbles: true, cancelable: true }));
+});
+

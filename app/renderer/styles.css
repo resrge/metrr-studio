@@ -1098,3 +1098,6 @@ input.hotkey.failed { border-color: #e5484d; }
 .seg.show-on { display: flex; gap: 4px; margin-bottom: 6px; }
 .seg.show-on .btn.on { border-color: var(--accent); color: var(--text); background: var(--panel-3); }
 .editable-sub { margin: 4px 0 6px 24px; font-size: 12px; }
+
+/* macOS: the virtual camera is Windows 11 only for now. */
+body[data-platform="darwin"] #vcamToggle { display: none; }

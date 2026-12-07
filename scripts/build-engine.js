@@ -1,6 +1,7 @@
 // Builds the Rust engine and puts it next to the crate as engine/engine.node (what app/main.js
 // loads). On Windows it also makes sure FFmpeg and LLVM are available and copies FFmpeg's DLLs
-// next to engine.node so Windows can find them.
+// next to engine.node so Windows can find them. On macOS it builds FFmpeg (once, see
+// build-ffmpeg-mac.sh) and copies its dylibs next to engine.node the same way.
 //
 //   node scripts/build-engine.js          release build
 //   node scripts/build-engine.js --debug  debug build (faster to compile, slower to run)
@@ -22,6 +23,12 @@ const libName = {
 if (!libName) {
   console.error(`Unsupported platform: ${process.platform}`);
   process.exit(1);
+}
+
+/** Where build-ffmpeg-mac.sh puts FFmpeg for this Mac's processor. */
+function macFfmpegDir() {
+  const arch = process.arch === 'arm64' ? 'arm64' : 'x86_64';
+  return path.join(__dirname, '..', 'third_party', `ffmpeg-mac-${arch}`);
 }
 
 /** FFmpeg's Rust bindings are generated with libclang (part of LLVM). */
@@ -52,6 +59,15 @@ async function main() {
     env.LIBCLANG_PATH = libclang;
   }
 
+  if (process.platform === 'darwin') {
+    const script = path.join(__dirname, 'build-ffmpeg-mac.sh');
+    const made = spawnSync('/bin/sh', [script], { stdio: 'inherit' });
+    if (made.status !== 0) process.exit(made.status || 1);
+    env.FFMPEG_DIR = macFfmpegDir();
+    env.PKG_CONFIG_PATH = path.join(env.FFMPEG_DIR, 'lib', 'pkgconfig');
+    env.MACOSX_DEPLOYMENT_TARGET = env.MACOSX_DEPLOYMENT_TARGET || '14.2';
+  }
+
   const cargo = spawnSync('cargo', ['build', ...(debug ? [] : ['--release'])], {
     cwd: engineDir,
     stdio: 'inherit',
@@ -75,6 +91,15 @@ async function main() {
       const bin = path.join(ffmpeg.dest, 'bin');
       for (const dll of fs.readdirSync(bin).filter((f) => f.toLowerCase().endsWith('.dll'))) {
         fs.copyFileSync(path.join(bin, dll), path.join(engineDir, dll));
+      }
+    }
+    if (process.platform === 'darwin') {
+      // engine.node looks for @rpath/libavcodec.62.dylib and so on next to itself. (These names
+      // are symlinks in FFmpeg's lib folder; copying follows them to the real files.)
+      const lib = path.join(macFfmpegDir(), 'lib');
+      for (const f of fs.readdirSync(engineDir).filter((n) => n.endsWith('.dylib'))) fs.rmSync(path.join(engineDir, f));
+      for (const dylib of fs.readdirSync(lib).filter((n) => /^lib(avcodec|avformat|avutil|swscale|swresample)\.\d+\.dylib$/.test(n))) {
+        fs.copyFileSync(path.join(lib, dylib), path.join(engineDir, dylib));
       }
     }
   } catch (err) {

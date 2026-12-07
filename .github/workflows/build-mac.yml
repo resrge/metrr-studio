@@ -1,0 +1,108 @@
+# Builds Metrr Studio for macOS (Intel and Apple silicon) on GitHub's Macs.
+#
+# - Publishing a GitHub release (build-installer.ps1 -Publish does that) builds both and attaches
+#   MetrrStudio-<version>-build<date>-mac-x64.dmg / .zip and -mac-arm64.dmg / .zip to it, plus
+#   latest-mac-<arch>.json for metrrstudio.com/updates.
+# - "Run workflow" on the Actions tab builds them without a release (download from the run).
+name: Build for macOS
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            arch: x64
+            cpu: x86_64
+          - runner: macos-15
+            arch: arm64
+            cpu: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.2"
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Rust and build tools
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          brew install nasm pkgconf
+
+      # FFmpeg takes a while to build; it only changes when its build script does.
+      - name: Cache FFmpeg
+        uses: actions/cache@v4
+        with:
+          path: third_party/ffmpeg-mac-${{ matrix.cpu }}
+          key: ffmpeg-mac-${{ matrix.cpu }}-${{ hashFiles('scripts/build-ffmpeg-mac.sh') }}
+
+      - name: Cache Rust
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: cargo-mac-${{ matrix.cpu }}-${{ hashFiles('engine/Cargo.lock') }}
+          restore-keys: cargo-mac-${{ matrix.cpu }}-
+
+      # Same build number as the Windows installer on this release (…-build20261207.exe), so both
+      # say the same thing in Settings → About. Otherwise today's date.
+      - name: Build number
+        run: |
+          BUILD=""
+          if [ "${{ github.event_name }}" = release ]; then
+            BUILD=$(gh release view "${{ github.event.release.tag_name }}" --repo "${{ github.repository }}" --json assets \
+              --jq '[.assets[].name | capture("MetrrStudio-Setup-.*-build(?<b>[0-9]{8})\\.exe").b][0] // ""')
+          fi
+          echo "METRR_BUILD=${BUILD:-$(date +%Y%m%d)}" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: sh scripts/build-mac.sh --skip-tests --keep-build
+
+      - name: Tests
+        run: npm test
+
+      # The GPU / audio tests need real hardware; GitHub's Macs may not have it. Shown, not fatal.
+      - name: Engine tests
+        continue-on-error: true
+        working-directory: engine
+        run: |
+          FF="$GITHUB_WORKSPACE/third_party/ffmpeg-mac-${{ matrix.cpu }}"
+          FFMPEG_DIR="$FF" PKG_CONFIG_PATH="$FF/lib/pkgconfig" DYLD_FALLBACK_LIBRARY_PATH="$FF/lib" \
+            cargo test --profile fasttest --lib
+
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" --repo "${{ github.repository }}" --clobber \
+            dist/MetrrStudio-*-mac-${{ matrix.arch }}.dmg \
+            dist/MetrrStudio-*-mac-${{ matrix.arch }}.zip \
+            dist/latest-mac-${{ matrix.arch }}.json
+
+      - name: Keep the files (manual runs)
+        if: github.event_name != 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: metrr-studio-mac-${{ matrix.arch }}
+          path: |
+            dist/MetrrStudio-*-mac-${{ matrix.arch }}.dmg
+            dist/MetrrStudio-*-mac-${{ matrix.arch }}.zip
+            dist/latest-mac-${{ matrix.arch }}.json

@@ -17,7 +17,20 @@ mod windows_app_audio;
 #[cfg(windows)]
 pub use self::windows_app_audio::{list_audio_apps, start_app_audio, AppAudio};
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use self::macos::*;
+#[cfg(target_os = "macos")]
+mod macos_camera;
+#[cfg(target_os = "macos")]
+pub use self::macos_camera::{list_cameras, start_camera};
+#[cfg(target_os = "macos")]
+mod macos_app_audio;
+#[cfg(target_os = "macos")]
+pub use self::macos_app_audio::{list_audio_apps, start_app_audio, AppAudio};
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod unsupported;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub use self::unsupported::*;
