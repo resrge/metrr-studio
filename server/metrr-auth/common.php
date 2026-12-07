@@ -74,7 +74,8 @@ function kick_token(array $params, array $config): void
     ]);
     $body = curl_exec($ch);
     $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-    curl_close($ch);
+    // (No curl_close(): it has done nothing since PHP 8.0 and PHP 8.5 warns about it, and a
+    // warning printed before the JSON would break the answer.)
     if ($body === false || $status === 0) json_out(502, ['error' => 'unreachable', 'message' => 'Couldn’t reach Kick. Try again.']);
     $json = json_decode((string) $body, true);
     if (!is_array($json)) json_out(502, ['error' => 'bad_response', 'message' => 'Kick sent an unexpected answer.']);

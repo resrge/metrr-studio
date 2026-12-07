@@ -119,6 +119,18 @@ function fakeFetch(routes, calls) {
     await assert.rejects(si.signInKick(), /isn’t set up/);
     await assert.rejects(si.get(), /Not signed in/);
   }
+  // A reply that isn't JSON (e.g. a PHP warning printed before it) or has no token is a failed
+  // sign-in, never an empty one. (0.21: PHP 8.5's curl_close() warning did exactly this.)
+  {
+    const reply = (ok, body) => async () => ({ ok, status: ok ? 200 : 400, json: async () => (typeof body === 'string' ? JSON.parse(body) : body) });
+    const make = (fetch) => new StreamInfo({ getConfig: () => ({}), defaults: {}, loadToken: () => null, saveToken: () => {}, fetch });
+    await assert.rejects(make(reply(true, '<br />Deprecated: curl_close()…{"access_token":"x"}')).form('https://x/token', {}, { token: true }), /no token/);
+    await assert.rejects(make(reply(true, { refresh_token: 'r' })).form('https://x/token', {}, { token: true }), /no token/);
+    await assert.rejects(make(reply(true, 'not json')).form('https://x/device', {}), /unexpected answer/);
+    assert.deepStrictEqual(await make(reply(true, { device_code: 'd' })).form('https://x/device', {}), { device_code: 'd' }, 'a device-code reply needs no token');
+    assert.strictEqual((await make(reply(true, { access_token: 'a' })).form('https://x/token', {}, { token: true })).access_token, 'a');
+  }
+
   console.log('stream info ok');
 })().catch((e) => {
   console.error(e);

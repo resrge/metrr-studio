@@ -3,13 +3,20 @@
 # - Publishing a GitHub release (build-installer.ps1 -Publish does that) builds both and attaches
 #   MetrrStudio-<version>-build<date>-mac-x64.dmg / .zip and -mac-arm64.dmg / .zip to it, plus
 #   latest-mac-<arch>.json for metrrstudio.com/updates.
-# - "Run workflow" on the Actions tab builds them without a release (download from the run).
+# - "Run workflow" on the Actions tab builds them from the latest code. Give it a release tag
+#   (gh workflow run build-mac.yml -f tag=v0.21.0) to attach them to that release; leave it
+#   empty to just download them from the run.
 name: Build for macOS
 
 on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Attach to this release (e.g. v0.21.0); empty = just build"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -32,6 +39,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "14.2"
       CSC_IDENTITY_AUTO_DISCOVERY: "false"
       GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
       - uses: actions/checkout@v4
 
@@ -68,8 +76,8 @@ jobs:
       - name: Build number
         run: |
           BUILD=""
-          if [ "${{ github.event_name }}" = release ]; then
-            BUILD=$(gh release view "${{ github.event.release.tag_name }}" --repo "${{ github.repository }}" --json assets \
+          if [ -n "$RELEASE_TAG" ]; then
+            BUILD=$(gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" --json assets \
               --jq '[.assets[].name | capture("MetrrStudio-Setup-.*-build(?<b>[0-9]{8})\\.exe").b][0] // ""')
           fi
           echo "METRR_BUILD=${BUILD:-$(date +%Y%m%d)}" >> "$GITHUB_ENV"
@@ -90,15 +98,15 @@ jobs:
             cargo test --profile fasttest --lib
 
       - name: Attach to the release
-        if: github.event_name == 'release'
+        if: env.RELEASE_TAG != ''
         run: |
-          gh release upload "${{ github.event.release.tag_name }}" --repo "${{ github.repository }}" --clobber \
+          gh release upload "$RELEASE_TAG" --repo "${{ github.repository }}" --clobber \
             dist/MetrrStudio-*-mac-${{ matrix.arch }}.dmg \
             dist/MetrrStudio-*-mac-${{ matrix.arch }}.zip \
             dist/latest-mac-${{ matrix.arch }}.json
 
       - name: Keep the files (manual runs)
-        if: github.event_name != 'release'
+        if: env.RELEASE_TAG == ''
         uses: actions/upload-artifact@v4
         with:
           name: metrr-studio-mac-${{ matrix.arch }}

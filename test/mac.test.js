@@ -39,11 +39,10 @@ const Module = require('node:module');
 
 // --- Twitch hears the real macOS version, not the Darwin kernel's ---
 {
-  const os = require('node:os');
   const EB = require('../app/enhanced-broadcasting');
   const had = process.getSystemVersion;
   process.getSystemVersion = () => '15.7.7';
-  const mac = EB.systemOf(os.release(), 'darwin', 'x64');
+  const mac = EB.systemOf(undefined, 'darwin', 'x64');
   assert.strictEqual(mac.name, 'macOS');
   assert.strictEqual(mac.version, '15.7.7', 'Electron\'s macOS version');
   assert.strictEqual(EB.systemOf('24.6.0', 'darwin', 'x64').version, '24.6.0', 'an explicit release is left alone');

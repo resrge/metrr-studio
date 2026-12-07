@@ -128,7 +128,7 @@ class StreamInfo {
             scopes: TWITCH_SCOPES,
             device_code: res.device_code,
             grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
-          });
+          }, { token: true });
         } catch (e) {
           if (/authorization_pending|slow_down/i.test(e.message)) continue;
           this.pending = null;
@@ -212,7 +212,7 @@ class StreamInfo {
       try {
         const code = u.searchParams.get('code');
         const tok = kickHelper
-          ? await this.form(`${kickHelper}/kick.php?action=token`, { code, code_verifier: verifier })
+          ? await this.form(`${kickHelper}/kick.php?action=token`, { code, code_verifier: verifier }, { token: true })
           : await this.form('https://id.kick.com/oauth/token', {
             grant_type: 'authorization_code',
             code,
@@ -220,7 +220,7 @@ class StreamInfo {
             client_secret: kickClientSecret,
             redirect_uri: KICK_REDIRECT,
             code_verifier: verifier,
-          });
+          }, { token: true });
         const token = { platform: 'kick', access: tok.access_token, refresh: tok.refresh_token, expiresAt: Date.now() + (tok.expires_in || 3600) * 1000, scopes: String(tok.scope || KICK_SCOPES).split(/[\s,]+/).filter(Boolean) };
         const me = await this.kickApi(token, 'GET', '/users');
         token.userId = me.data?.[0]?.user_id;
@@ -258,10 +258,16 @@ class StreamInfo {
 
   // --- Both ----------------------------------------------------------------------------------------
 
-  async form(url, params) {
+  /** POST a form. `token`: the answer must carry an access token (sign-in and refresh). */
+  async form(url, params, { token = false } = {}) {
     const res = await this.fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(params).toString() });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok) throw new StreamInfoError(json.message || json.error_description || json.error || `Sign-in failed (${res.status})`);
+    const json = await res.json().catch(() => null);
+    if (!res.ok) throw new StreamInfoError(json?.message || json?.error_description || json?.error || `Sign-in failed (${res.status})`);
+    // A reply that isn't JSON (a PHP warning printed in front of it, a proxy's error page…), or a
+    // sign-in / refresh reply without a token, is a failure, not an empty sign-in.
+    if (!json || (token && (typeof json.access_token !== 'string' || !json.access_token))) {
+      throw new StreamInfoError(token ? 'Sign-in failed: the answer had no token. Try again in a minute.' : 'Sign-in failed: unexpected answer. Try again in a minute.');
+    }
     return json;
   }
 
@@ -286,7 +292,7 @@ class StreamInfo {
     }
     let r;
     try {
-      r = await this.form(url, params);
+      r = await this.form(url, params, { token: true });
     } catch {
       this.saveToken(null);
       throw new StreamInfoError('Your sign-in ran out. Sign in again in Settings → Channel.');
