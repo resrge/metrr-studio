@@ -480,9 +480,41 @@ pub struct Compositor {
     iso_quad: wgpu::Buffer,
     /// Item effects, set up the first time an item has any.
     effects: Option<Effects>,
+    /// Multiview: every scene small in one picture, made when Multiview is first shown.
+    multiview: Option<Multiview>,
     started: std::time::Instant,
     pub canvas_width: u32,
     pub canvas_height: u32,
+}
+
+/// Multiview's grid picture and its own vertex buffer (the main one is rewritten every frame).
+struct Multiview {
+    target: Target,
+    vertices: wgpu::Buffer,
+    cols: u32,
+    cell_width: u32,
+    cell_height: u32,
+    /// The copy waiting to be read: (buffer, number of scenes, submission).
+    pending: Option<(bool, u32, wgpu::SubmissionIndex)>,
+}
+
+/// One multiview picture: scenes in a grid of `cols` columns, each cell `cell_width` x `cell_height`,
+/// left to right, top to bottom, in the order they were given.
+pub struct MultiviewFrame {
+    pub width: u32,
+    pub height: u32,
+    pub cols: u32,
+    pub cell_width: u32,
+    pub cell_height: u32,
+    pub count: u32,
+    pub data: Vec<u8>,
+}
+
+/// Grid size for `n` scenes: up to 4 across.
+pub fn multiview_grid(n: u32) -> (u32, u32) {
+    let n = n.max(1);
+    let cols = n.min(4);
+    (cols, n.div_ceil(cols))
 }
 
 /// Everything one frame produced, when asked for.
@@ -783,6 +815,7 @@ impl Compositor {
             last_iso_submit: None,
             iso_quad,
             effects: None,
+            multiview: None,
             started: std::time::Instant::now(),
             canvas_width,
             canvas_height,
@@ -1374,6 +1407,109 @@ impl Compositor {
         out
     }
 
+    /// Multiview: draw every scene into its cell of one grid picture. Read back pipelined like the
+    /// preview: returns the picture drawn on the previous call (None the first time, or after the
+    /// grid changed shape). Cheap enough to run a few times a second next to the main render.
+    pub fn multiview(&mut self, scenes: &[Vec<DrawItem<'_>>], cell_width: u32) -> Option<MultiviewFrame> {
+        if scenes.is_empty() {
+            self.multiview = None;
+            return None;
+        }
+        let (cell_w, cell_h) = crate::preview::preview_size(self.canvas_width, self.canvas_height, cell_width.clamp(32, 960));
+        let (cols, rows) = multiview_grid(scenes.len() as u32);
+        let (w, h) = (cols * cell_w, rows * cell_h);
+        let fits = self.multiview.as_ref().is_some_and(|m| m.target.readback.width == w && m.target.readback.height == h && m.cols == cols && m.cell_width == cell_w);
+        if !fits {
+            let vertices = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("multiview quads"),
+                size: (MAX_QUADS * 6 * std::mem::size_of::<Vertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.multiview = Some(Multiview { target: Target::new_piped(&self.device, "multiview", w, h, CANVAS_FORMAT), vertices, cols, cell_width: cell_w, cell_height: cell_h, pending: None });
+        }
+
+        // Effects for every scene at once (they run in their own submission first).
+        let flat: Vec<DrawItem<'_>> = scenes.iter().flat_map(|l| l.iter().map(|i| DrawItem { ..*i })).collect();
+        let [fx, _, _, _] = self.run_effects([&flat, &[], &[], &[]]);
+        let mut verts: Vec<Vertex> = Vec::with_capacity(flat.len() * 6);
+        let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(scenes.len()); // (first item index in flat, count)
+        let mut at = 0usize;
+        for list in scenes {
+            let first = verts.len() / 6;
+            let mut n = 0u32;
+            for (i, item) in list.iter().enumerate() {
+                if verts.len() / 6 >= MAX_QUADS {
+                    break;
+                }
+                verts.extend_from_slice(&self.quad_for(item, fx.get(at + i).and_then(|r| r.as_ref())));
+                n += 1;
+            }
+            ranges.push((first as u32, n));
+            at += list.len();
+        }
+        let pool = self.effects.as_ref().map(|e| &e.pool[..]).unwrap_or(&[]);
+        let mv = self.multiview.as_mut()?;
+        self.queue.write_buffer(&mv.vertices, 0, bytemuck::cast_slice(&verts));
+
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("multiview") });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("multiview"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &mv.target.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.pipelines[&(CANVAS_FORMAT, "fs")]);
+            pass.set_vertex_buffer(0, mv.vertices.slice(..));
+            let mut item_at = 0usize;
+            for (s, ((first, count), list)) in ranges.iter().zip(scenes).enumerate() {
+                let (cx, cy) = ((s as u32 % cols) * cell_w, (s as u32 / cols) * cell_h);
+                // Item quads are in canvas coordinates mapped to clip space; the viewport puts the
+                // whole canvas into this cell (and clips anything outside it).
+                pass.set_viewport(cx as f32, cy as f32, cell_w as f32, cell_h as f32, 0.0, 1.0);
+                pass.set_scissor_rect(cx, cy, cell_w, cell_h);
+                for i in 0..*count as usize {
+                    let item = &list[i];
+                    let bind_group = match fx.get(item_at + i).and_then(|r| r.as_ref()) {
+                        Some(r) => &pool[r.tex].bind_group,
+                        None => &item.texture.bind_group,
+                    };
+                    pass.set_bind_group(0, bind_group, &[]);
+                    let v = (first + i as u32) * 6;
+                    pass.draw(v..v + 6, 0..1);
+                }
+                item_at += list.len();
+            }
+        }
+        let slot = mv.pending.as_ref().map_or(false, |(b, _, _)| !b);
+        let readback = mv.target.buffer(slot);
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &mv.target.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback.buffer,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(readback.padded_bytes_per_row), rows_per_image: Some(readback.height) },
+            },
+            wgpu::Extent3d { width: readback.width, height: readback.height, depth_or_array_layers: 1 },
+        );
+        let submitted = self.queue.submit(Some(encoder.finish()));
+        let previous = mv.pending.replace((slot, scenes.len() as u32, submitted));
+        let (prev_slot, count, sub) = previous?;
+        let mv = self.multiview.as_ref()?;
+        let rb = mv.target.buffer(prev_slot);
+        let data = self.read_after(rb, Some(sub));
+        Some(MultiviewFrame { width: rb.width, height: rb.height, cols: mv.cols, cell_width: mv.cell_width, cell_height: mv.cell_height, count, data })
+    }
+
+    /// Multiview is off: let its picture go.
+    pub fn drop_multiview(&mut self) {
+        self.multiview = None;
+    }
+
     /// Editable recording: every source recorded on its own, each scaled to its size, as NV12
     /// planes for its encoder. All are drawn in one submission and read back a frame later (like
     /// the main video), so recording several sources never makes the render thread wait on the
@@ -1523,6 +1659,45 @@ mod tests {
         // Canvas readback is still plain RGBA.
         let rgba = out.canvas_rgba.unwrap();
         assert_eq!(&rgba[(4 * 64 + 10) * 4..(4 * 64 + 10) * 4 + 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn multiview_puts_each_scene_in_its_cell() {
+        let (w, h) = (64u32, 36u32);
+        let Ok(mut c) = Compositor::new(w, h, 64) else {
+            eprintln!("no GPU, skipping");
+            return;
+        };
+        let colors: [[u8; 4]; 5] = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255], [255, 255, 0, 255]];
+        let texes: Vec<_> = colors.iter().map(|col| {
+            let t = c.ensure_texture(None, 1, 1, PixelFormat::Rgba8);
+            c.upload(&t, col);
+            t
+        }).collect();
+        // Each scene: its colour on the left half only (the right half stays black), so a
+        // scene leaking outside its cell would show.
+        let half = Transform { scale_x: w as f32 / 2.0, scale_y: h as f32, ..Default::default() };
+        let scenes: Vec<Vec<DrawItem<'_>>> = texes.iter().map(|t| vec![DrawItem::plain(t, 1.0, 1.0, half)]).collect();
+        assert!(c.multiview(&scenes, 32).is_none(), "read back on the next call");
+        let f = c.multiview(&scenes, 32).expect("the grid from the call before");
+        assert_eq!((f.cols, f.cell_width, f.cell_height, f.count), (4, 32, 18, 5));
+        assert_eq!((f.width, f.height), (128, 36));
+        let px = |x: u32, y: u32| {
+            let o = ((y * f.width + x) * 4) as usize;
+            [f.data[o], f.data[o + 1], f.data[o + 2]]
+        };
+        for (i, col) in colors.iter().enumerate() {
+            let (cx, cy) = ((i as u32 % 4) * 32, (i as u32 / 4) * 18);
+            let left = px(cx + 8, cy + 9);
+            let right = px(cx + 24, cy + 9);
+            assert!(left.iter().zip(col.iter()).all(|(a, b)| a.abs_diff(*b) < 8), "scene {i} left {left:?}");
+            assert!(right.iter().all(|v| *v < 8), "scene {i} right {right:?}");
+        }
+        // The empty cells in the last row are black.
+        assert!(px(64 + 8, 18 + 9).iter().all(|v| *v < 8));
+        // Fewer scenes: a new grid shape starts over.
+        assert!(c.multiview(&scenes[..2], 32).is_none());
+        assert_eq!(c.multiview(&scenes[..2], 32).map(|f| (f.cols, f.width, f.height)), Some((2, 64, 18)));
     }
 
     #[test]

@@ -1,0 +1,9 @@
+html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+body.idle { cursor: none; }
+#c { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.hint { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); padding: 6px 14px; border-radius: 999px; background: rgba(20, 22, 30, .8); color: #c9cedb; font: 600 13px "Segoe UI", system-ui, sans-serif; transition: opacity .4s; }
+body.idle .hint { opacity: 0; }
+
+.mv-full { position: absolute; inset: 0; display: flex; }
+.mv-full .mv { border-radius: 0; }
+.mv-full .mv-tile { cursor: default; }

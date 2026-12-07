@@ -1,5 +1,5 @@
 // Main process: owns the native engine, settings, the scene collection file, and IPC.
-const { app, BrowserWindow, ipcMain, dialog, shell, safeStorage, crashReporter, nativeImage, globalShortcut } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, safeStorage, crashReporter, nativeImage, globalShortcut, screen, net } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 
@@ -28,6 +28,25 @@ function requireEngine() {
 
 function sendPreview(frame) {
   if (win && !win.isDestroyed()) win.webContents.send('preview:frame', frame);
+  // Projectors: program, the Studio Mode edit scene, or the vertical canvas.
+  if (projectors.size) {
+    const kind = frame.multiview ? 'grid' : frame.vertical ? 'vertical' : frame.studio ? 'studio' : 'program';
+    for (const [w, k] of projectors) {
+      if (w.isDestroyed()) continue;
+      // The Multiview projector gets Program, Preview and the scene grid.
+      if (k === kind || (k === 'multiview' && kind !== 'vertical')) w.webContents.send('projector:frame', frame);
+    }
+  }
+}
+const projectors = new Map(); // BrowserWindow -> 'program' | 'studio' | 'vertical' | 'multiview'
+let multiviewState = null; // names and live scenes for Multiview projectors (from the main window)
+function multiviewProjectorCount() {
+  let n = 0;
+  for (const [w, k] of projectors) if (k === 'multiview' && !w.isDestroyed()) n += 1;
+  return n;
+}
+function tellMultiviewProjectors() {
+  if (win && !win.isDestroyed()) win.webContents.send('multiview:projectors', multiviewProjectorCount());
 }
 
 async function startEngine() {
@@ -92,15 +111,33 @@ const defaultSettings = () => ({
   // Editable recording: strips on their own audio tracks, chosen sources as their own files,
   // and a timeline of the scenes, all in one folder (see editable-recording.js).
   editableRecording: false,
-  stream: { service: 'twitch', server: '', keyEnc: '' },
+  // Editable recording: sources on their own are only recorded while they're on the program.
+  editableOnlyLive: true,
+  // enhanced: Twitch Enhanced Broadcasting (several qualities sent from here); dualFormat: also the
+  // vertical canvas, for Twitch mobile; maxTracks / maxKbps: 0 = Twitch decides.
+  stream: { service: 'twitch', server: '', keyEnc: '', enhanced: false, dualFormat: false, maxTracks: 0, maxKbps: 0 },
+  // The stream's size: 'auto' (1080p at most for Twitch and Kick), 'canvas', '1080' or '720'.
+  streamResolution: 'auto',
   // Remote control (Stream Deck plugin, Touch Portal, Companion, scripts).
   remote: { enabled: false, port: 4466, lan: false, password: '' },
   // Streamer extras switched off to save GPU time (family -> false); everything else is on.
   features: {},
   // The vertical canvas's own stream (Shorts / TikTok). Its size lives with the scenes.
-  vertical: { service: 'youtube', server: '', keyEnc: '', bitrateKbps: 6000 },
+  vertical: { service: 'youtube', server: '', keyEnc: '', bitrateKbps: 6000, recordWithMain: true },
   // Stream info (title, category, viewers): which platform and the sign-in (encrypted).
   streamInfo: { platform: '', twitchClientId: '', kickClientId: '', kickClientSecretEnc: '', tokenEnc: '' },
+  // 0.18: recordings in H.264 / HEVC / AV1, split every N minutes (0 = one file)
+  recordCodec: 'h264',
+  segmentMinutes: 0,
+  // 0.18: the replay buffer (Save replay keeps the last N seconds)
+  replay: { seconds: 30, autoStart: false, openInCutline: false, cutlinePath: '', hotkey: '' },
+  // 0.18: more places to stream to at the same time as the main stream
+  // [{ id, name, service: 'twitch'|'youtube'|'kick'|'custom', server, keyEnc, bitrateKbps, vertical, enabled }]
+  destinations: [],
+  // 0.19: profiles: named sets of stream + output settings (see PROFILE_KEYS)
+  profiles: [{ id: 'default', name: 'Default', values: null }],
+  activeProfile: 'default',
+  setupDone: false,
 });
 
 // Ingest servers for the services that have a fixed one. Kick gives each streamer their own
@@ -165,24 +202,77 @@ function streamInfoPublic() {
 
 const infoDone = (err) => {
   if (win && !win.isDestroyed()) win.webContents.send('info:changed', { error: err ? String(err.message || err) : null, status: streamInfoPublic() });
+  community.kickSlug = '';
+  community.start();
 };
 ipcMain.handle('info:status', () => streamInfoPublic());
 ipcMain.handle('info:signin', (_e, platform) => (platform === 'kick' ? streamInfo.signInKick(infoDone) : streamInfo.signInTwitch(infoDone)));
 ipcMain.handle('info:cancel', () => streamInfo.cancel());
 ipcMain.handle('info:signout', () => {
   streamInfo.signOut();
+  community.kickSlug = '';
+  community.start();
   return streamInfoPublic();
 });
 ipcMain.handle('info:get', () => streamInfo.get());
 ipcMain.handle('info:update', (_e, patch) => streamInfo.update(patch || {}));
 ipcMain.handle('info:search', (_e, q) => streamInfo.searchCategories(q));
 
+// --- Community (0.17): chat, emotes, alerts, events, goals, subathon -----------------------------
+const { Community } = require('./community');
+const chatWindows = new Set(); // pop-out chat windows (0.20)
+const community = new Community({
+  dir: () => app.getPath('userData'),
+  clientId: () => streamInfo.apps().twitchClientId,
+  twitchToken: () => {
+    const tok = streamInfo.loadToken();
+    return tok && tok.platform === 'twitch' ? tok : null;
+  },
+  freshToken: (force) => streamInfo.token(force),
+  kickToken: () => {
+    const tok = streamInfo.loadToken();
+    return tok && tok.platform === 'kick' ? tok : null;
+  },
+  kickCall: (method, p, body) => streamInfo.call((tok) => {
+    if (tok.platform !== 'kick') throw new Error('Sign in with Kick first (Settings → Channel).');
+    return streamInfo.kickApi(tok, method, p, body);
+  }),
+  // kick.com's own API sits behind a bot check that Chromium's network stack gets through.
+  kickFetch: (url, o) => net.fetch(url, o),
+  emit: (ch, data) => {
+    if (win && !win.isDestroyed()) win.webContents.send(ch, data);
+    for (const w of chatWindows) if (!w.isDestroyed()) w.webContents.send(ch, data);
+    browserSources.pushFeed(ch, data);
+  },
+  playSound: (file, volume) => {
+    if (engine && gpu && file) engine.playSound(String(file), Number(volume) || 1).catch(() => {});
+  },
+});
+if (process.env.METRR_E2E) global.__metrrCommunity = { community, C: require('./shared/chat-core'), SCOPES: require('./community').SCOPES, fromEventSub: require('./community').fromEventSub }; // end-to-end tests drive it
+ipcMain.handle('community:snapshot', () => community.snapshot());
+ipcMain.handle('community:config', (_e, cfg) => (cfg ? community.setConfig(cfg) : (community.load(), community.config)));
+const plat = (p) => (p === 'kick' ? 'kick' : p === 'twitch' ? 'twitch' : undefined);
+ipcMain.handle('community:send', (_e, text, replyTo, platform) => community.send(text, replyTo, plat(platform)));
+ipcMain.handle('community:delete', (_e, id, platform) => community.deleteMessage(String(id), plat(platform)));
+ipcMain.handle('community:ban', (_e, userId, seconds, reason, platform) => community.ban(userId, Number(seconds) || 0, reason, plat(platform)));
+ipcMain.handle('community:test', (_e, type) => community.test(String(type)));
+ipcMain.handle('community:replay', (_e, id) => community.replay(String(id)));
+ipcMain.handle('community:skip', () => community.skipAlert());
+ipcMain.handle('community:subathon', (_e, action, seconds) => community.subathonAction(String(action), Number(seconds) || 0));
+ipcMain.handle('community:clear-events', () => {
+  community.events = [];
+  community.write('events.json', []);
+  return [];
+});
+
 const publicSettings = () => {
-  const { stream, vertical, streamInfo, ...rest } = settings;
+  const { stream, vertical, streamInfo, destinations, profiles, ...rest } = settings;
   return {
     ...rest,
-    stream: { service: stream.service, server: stream.server, hasKey: Boolean(loadStreamKey()) },
-    vertical: { service: vertical.service, server: vertical.server, bitrateKbps: vertical.bitrateKbps, hasKey: Boolean(unseal(vertical.keyEnc)) },
+    profiles: profiles.map((p) => ({ id: p.id, name: p.name })),
+    destinations: destinations.map(({ keyEnc, ...d }) => ({ ...d, hasKey: Boolean(unseal(keyEnc)) })),
+    stream: { service: stream.service, server: stream.server, hasKey: Boolean(loadStreamKey()), enhanced: Boolean(stream.enhanced), dualFormat: Boolean(stream.dualFormat), maxTracks: stream.maxTracks || 0, maxKbps: stream.maxKbps || 0 },
+    vertical: { service: vertical.service, server: vertical.server, bitrateKbps: vertical.bitrateKbps, recordWithMain: vertical.recordWithMain !== false, hasKey: Boolean(unseal(vertical.keyEnc)) },
     streamInfo: streamInfoPublic(),
     serviceServers: SERVICE_SERVERS,
   };
@@ -488,7 +578,7 @@ process.on('unhandledRejection', (err) => logCrash('main promise error', String(
 // Bug report: built when asked, shown to you first, saved only where you choose.
 ipcMain.handle('app:bug-report', () => {
   const { buildReport } = require('./bug-report');
-  const { screen } = require('electron');
+  // (screen comes from the top of the file)
   return buildReport({ app, screen, settings, collection: lastCollection, gpu, engineError: engineStartError, logDir, crashedLastTime });
 });
 ipcMain.handle('app:save-report', async (_e, text) => {
@@ -755,6 +845,7 @@ const { BrowserSources } = require('./browser-sources');
 let lastInteractFrame = 0;
 const browserSources = new BrowserSources({
   engine: () => (engine && gpu ? engine : null),
+  communitySnapshot: () => community.snapshot(),
   fps: () => settings.fps || 30,
   onFrame: (id, image) => {
     // Mirror the page into the Interact window at up to ~20 fps.
@@ -874,7 +965,20 @@ ipcMain.handle('settings:update', async (_e, patch) => {
   const restartKeys = ['canvasWidth', 'canvasHeight', 'fps'];
   const needsRestart = restartKeys.some((k) => patch[k] !== undefined && patch[k] !== settings[k]);
   if (patch.fps !== undefined && patch.fps !== settings.fps) browserSources.setFps(patch.fps);
-  const plain = ['bitrateKbps', 'recordFormat', 'recordTracks', 'encoder', 'streamBitrateKbps', 'streamTrack', 'vodTrack', 'editableRecording'];
+  const plain = ['bitrateKbps', 'recordFormat', 'recordTracks', 'encoder', 'streamBitrateKbps', 'streamTrack', 'vodTrack', 'editableRecording', 'editableOnlyLive'];
+  if (['h264', 'hevc', 'av1'].includes(patch.recordCodec)) settings.recordCodec = patch.recordCodec;
+  if (['auto', 'canvas', '1080', '720'].includes(patch.streamResolution)) settings.streamResolution = patch.streamResolution;
+  if (Number.isFinite(patch.segmentMinutes)) settings.segmentMinutes = Math.round(Math.min(720, Math.max(0, patch.segmentMinutes)));
+  if (patch.replay && typeof patch.replay === 'object') {
+    const r = patch.replay;
+    if (Number.isFinite(r.seconds)) settings.replay.seconds = Math.round(Math.min(600, Math.max(5, r.seconds)));
+    if (typeof r.autoStart === 'boolean') settings.replay.autoStart = r.autoStart;
+    if (typeof r.openInCutline === 'boolean') settings.replay.openInCutline = r.openInCutline;
+    if (typeof r.cutlinePath === 'string') settings.replay.cutlinePath = r.cutlinePath.trim().slice(0, 500);
+    if (typeof r.hotkey === 'string') settings.replay.hotkey = r.hotkey.slice(0, 60);
+  }
+  if (Array.isArray(patch.destinations)) settings.destinations = cleanDestinations(patch.destinations);
+  if (typeof patch.setupDone === 'boolean') settings.setupDone = patch.setupDone;
   for (const key of [...restartKeys, ...plain]) {
     if (patch[key] !== undefined) settings[key] = patch[key];
   }
@@ -896,12 +1000,17 @@ ipcMain.handle('settings:update', async (_e, patch) => {
     if (typeof v.key === 'string' && v.key.trim()) settings.vertical.keyEnc = seal(v.key.trim());
     if (v.clearKey) settings.vertical.keyEnc = '';
     if (Number.isFinite(v.bitrateKbps)) settings.vertical.bitrateKbps = Math.round(Math.min(50000, Math.max(500, v.bitrateKbps)));
+    if (typeof v.recordWithMain === 'boolean') settings.vertical.recordWithMain = v.recordWithMain;
   }
   if (patch.stream) {
     if (patch.stream.service !== undefined) settings.stream.service = patch.stream.service;
     if (patch.stream.server !== undefined) settings.stream.server = patch.stream.server;
     if (typeof patch.stream.key === 'string' && patch.stream.key.trim()) saveStreamKey(patch.stream.key.trim());
     if (patch.stream.clearKey) saveStreamKey('');
+    if (patch.stream.enhanced !== undefined) settings.stream.enhanced = Boolean(patch.stream.enhanced);
+    if (patch.stream.dualFormat !== undefined) settings.stream.dualFormat = Boolean(patch.stream.dualFormat);
+    if (patch.stream.maxTracks !== undefined) settings.stream.maxTracks = Math.max(0, Math.min(8, Math.round(Number(patch.stream.maxTracks) || 0)));
+    if (patch.stream.maxKbps !== undefined) settings.stream.maxKbps = Math.max(0, Math.min(100000, Math.round(Number(patch.stream.maxKbps) || 0)));
   }
   writeJson('settings.json', settings);
   if (needsRestart && engine) {
@@ -911,6 +1020,175 @@ ipcMain.handle('settings:update', async (_e, patch) => {
   return { settings: publicSettings(), gpu, startError: engineStartError };
 });
 
+// --- Profiles (0.19): named sets of stream + output settings, switched from the top bar ---------
+const PROFILE_KEYS = ['stream', 'streamBitrateKbps', 'streamResolution', 'streamTrack', 'vodTrack', 'encoder', 'bitrateKbps', 'audioBitrateKbps', 'recordFormat', 'recordCodec', 'recordTracks', 'segmentMinutes', 'destinations', 'vertical', 'canvasWidth', 'canvasHeight', 'fps'];
+const snapshotProfile = () => JSON.parse(JSON.stringify(Object.fromEntries(PROFILE_KEYS.map((k) => [k, settings[k]]))));
+const busyOutputs = () => ['stream', 'record', 'stream-v', 'record-v'].some((id) => outputRunning(id));
+
+async function switchProfile(id) {
+  const target = settings.profiles.find((p) => p.id === id);
+  if (!target) throw new Error('No such profile');
+  if (target.id === settings.activeProfile) return publicSettings();
+  if (busyOutputs()) throw new Error('Stop streaming and recording to switch profiles.');
+  const current = settings.profiles.find((p) => p.id === settings.activeProfile);
+  if (current) current.values = snapshotProfile();
+  const before = { w: settings.canvasWidth, h: settings.canvasHeight, fps: settings.fps };
+  if (target.values) for (const k of PROFILE_KEYS) if (target.values[k] !== undefined) settings[k] = JSON.parse(JSON.stringify(target.values[k]));
+  settings.activeProfile = target.id;
+  writeJson('settings.json', settings);
+  if (engine && (before.w !== settings.canvasWidth || before.h !== settings.canvasHeight || before.fps !== settings.fps)) {
+    browserSources.setFps(settings.fps);
+    if (gpu) await engine.stopEngine();
+    await startEngine();
+  }
+  return publicSettings();
+}
+
+const settingsReply = () => ({ settings: publicSettings(), gpu, startError: engineStartError });
+ipcMain.handle('profile:switch', async (_e, id) => {
+  await switchProfile(String(id));
+  return settingsReply();
+});
+ipcMain.handle('profile:create', (_e, name) => {
+  const current = settings.profiles.find((p) => p.id === settings.activeProfile);
+  if (current) current.values = snapshotProfile();
+  const p = { id: Math.random().toString(36).slice(2, 10), name: String(name || 'New profile').trim().slice(0, 40) || 'New profile', values: snapshotProfile() };
+  settings.profiles.push(p);
+  settings.activeProfile = p.id;
+  writeJson('settings.json', settings);
+  return settingsReply();
+});
+ipcMain.handle('profile:rename', (_e, id, name) => {
+  const p = settings.profiles.find((x) => x.id === id);
+  if (p && String(name).trim()) p.name = String(name).trim().slice(0, 40);
+  writeJson('settings.json', settings);
+  return settingsReply();
+});
+ipcMain.handle('profile:delete', async (_e, id) => {
+  if (settings.profiles.length <= 1) throw new Error('Keep at least one profile.');
+  if (id === settings.activeProfile) await switchProfile(settings.profiles.find((p) => p.id !== id).id);
+  settings.profiles = settings.profiles.filter((p) => p.id !== id);
+  writeJson('settings.json', settings);
+  return settingsReply();
+});
+
+// --- Setup wizard: upload test (0.19) ------------------------------------------------------------
+// Twitch takes a stream key with ?bandwidthtest=true and doesn't show it to anyone. We send a
+// high bitrate for a few seconds and see how much actually gets out.
+ipcMain.handle('wizard:bandwidth', async (_e, keyIn) => {
+  const key = String(keyIn || '').trim() || (settings.stream.service === 'twitch' ? loadStreamKey() : '');
+  if (!key) throw new Error('A Twitch stream key is needed for the test.');
+  if (outputRunning('stream')) throw new Error('Stop streaming first.');
+  const eng = requireEngine();
+  const id = 'stream-bwtest';
+  const tryKbps = 12000;
+  await eng.startOutput({ id, url: `${SERVICE_SERVERS.twitch}/${key}?bandwidthtest=true`, encoder: settings.encoder, bitrateKbps: tryKbps, audioBitrateKbps: 160, tracks: [0] });
+  const samples = [];
+  let dropped = 0;
+  let error = null;
+  const started = Date.now();
+  try {
+    while (Date.now() - started < 14000) {
+      await new Promise((r) => setTimeout(r, 500));
+      const o = (eng.getStatus().outputs || []).find((x) => x.id === id);
+      if (!o) break;
+      if (o.error) {
+        error = o.error;
+        break;
+      }
+      if (Date.now() - started > 4000 && o.state === 'live') samples.push(o.kbps);
+      dropped = o.dropped;
+    }
+  } finally {
+    await eng.stopOutput(id).catch(() => {});
+  }
+  if (error) throw new Error(error);
+  if (samples.length < 4) throw new Error('Twitch didn\u2019t accept the test stream. Check the stream key.');
+  samples.sort((a, b) => a - b);
+  const median = samples[Math.floor(samples.length / 2)];
+  return { kbps: Math.round(median), tried: tryKbps, dropped, limited: dropped > 0 || median < tryKbps * 0.85 };
+});
+
+// --- Projector (0.19): program / Studio edit scene / vertical canvas, full screen or windowed ----
+ipcMain.handle('projector:displays', () => {
+  const primary = screen.getPrimaryDisplay().id;
+  return screen.getAllDisplays().map((d, i) => ({ id: d.id, label: `Display ${i + 1}${d.id === primary ? ' (main)' : ''}`, width: Math.round(d.size.width * d.scaleFactor), height: Math.round(d.size.height * d.scaleFactor) }));
+});
+ipcMain.handle('projector:open', (_e, kind, displayId) => {
+  kind = ['program', 'studio', 'vertical', 'multiview'].includes(kind) ? kind : 'program';
+  const display = displayId != null ? screen.getAllDisplays().find((d) => d.id === displayId) : null;
+  const vertical = kind === 'vertical';
+  const w = new BrowserWindow({
+    title: `Metrr Studio: ${{ program: 'Program', studio: 'Preview', vertical: 'Vertical', multiview: 'Multiview' }[kind]} projector`,
+    backgroundColor: '#000000',
+    autoHideMenuBar: true,
+    ...(display ? { ...display.bounds, frame: false, fullscreen: true } : { width: vertical ? 540 : kind === 'multiview' ? 1280 : 960, height: vertical ? 960 : kind === 'multiview' ? 760 : 540 }),
+    webPreferences: { preload: path.join(__dirname, 'projector', 'preload.js'), contextIsolation: true, sandbox: true },
+  });
+  projectors.set(w, kind);
+  w.on('closed', () => {
+    projectors.delete(w);
+    if (kind === 'multiview') tellMultiviewProjectors();
+  });
+  if (kind === 'multiview') {
+    w.webContents.on('did-finish-load', () => multiviewState && w.webContents.send('projector:mvstate', multiviewState));
+    tellMultiviewProjectors();
+  }
+  w.loadFile(path.join(__dirname, 'projector', 'projector.html'), { query: { kind } });
+  return true;
+});
+// Pop-out chat (0.20): one window, remembered where you left it.
+ipcMain.handle('chat:popout', () => {
+  const open = [...chatWindows].find((w) => !w.isDestroyed());
+  if (open) {
+    if (open.isMinimized()) open.restore();
+    open.focus();
+    return true;
+  }
+  const b = settings.chatWindow && typeof settings.chatWindow === 'object' ? settings.chatWindow : {};
+  const onScreen = Number.isFinite(b.x) && screen.getAllDisplays().some((d) => b.x >= d.bounds.x - 50 && b.y >= d.bounds.y - 50 && b.x < d.bounds.x + d.bounds.width - 50 && b.y < d.bounds.y + d.bounds.height - 50);
+  const w = new BrowserWindow({
+    title: 'Metrr Studio: Chat',
+    backgroundColor: '#12141b',
+    autoHideMenuBar: true,
+    width: Math.max(280, Math.min(2400, Number(b.width) || 420)),
+    height: Math.max(300, Math.min(2000, Number(b.height) || 720)),
+    ...(onScreen ? { x: b.x, y: b.y } : {}),
+    minWidth: 260,
+    minHeight: 260,
+    icon: path.join(__dirname, '..', 'assets', process.platform === 'win32' ? 'icon.ico' : 'icon.png'),
+    webPreferences: { preload: path.join(__dirname, 'chat-window', 'preload.js'), contextIsolation: true, sandbox: true },
+  });
+  chatWindows.add(w);
+  const remember = () => {
+    if (w.isDestroyed() || w.isMinimized() || w.isFullScreen()) return;
+    settings.chatWindow = w.getBounds();
+    writeJson('settings.json', settings);
+  };
+  let t = null;
+  const later = () => { clearTimeout(t); t = setTimeout(remember, 600); };
+  w.on('move', later);
+  w.on('resize', later);
+  w.on('closed', () => { clearTimeout(t); chatWindows.delete(w); });
+  w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  w.loadFile(path.join(__dirname, 'chat-window', 'chat.html'));
+  return true;
+});
+ipcMain.handle('chat:pin', (e, on) => {
+  const w = BrowserWindow.fromWebContents(e.sender);
+  if (w && chatWindows.has(w)) w.setAlwaysOnTop(Boolean(on), 'floating');
+  return Boolean(on);
+});
+ipcMain.on('multiview:state', (_e, st) => {
+  multiviewState = st;
+  for (const [w, k] of projectors) if (k === 'multiview' && !w.isDestroyed()) w.webContents.send('projector:mvstate', st);
+});
+ipcMain.on('projector:close', (e) => BrowserWindow.fromWebContents(e.sender)?.close());
+ipcMain.on('projector:fullscreen', (e) => {
+  const w = BrowserWindow.fromWebContents(e.sender);
+  if (w) w.setFullScreen(!w.isFullScreen());
+});
+
 ipcMain.handle('record:start', async () => {
   const ext = settings.recordFormat === 'mkv' ? 'mkv' : 'mp4';
   const name = `Recording ${timestamp()}`;
@@ -918,19 +1196,38 @@ ipcMain.handle('record:start', async () => {
     id: 'record',
     container: ext,
     encoder: settings.encoder,
+    codec: settings.recordCodec || 'h264',
     bitrateKbps: settings.bitrateKbps,
     audioBitrateKbps: settings.audioBitrateKbps,
     tracks: settings.recordTracks.length ? settings.recordTracks : [0],
   };
+  // With the vertical canvas on, Start Recording records it too (Settings → Vertical), unless
+  // it's already being recorded from its own Record button.
+  const withVertical = Boolean(lastEngineCollection?.vertical?.enabled) && settings.vertical.recordWithMain !== false && !outputRunning('record-v');
+  const verticalOptions = (file, stems) => ({ ...options, id: 'record-v', path: file, vertical: true, ...(stems ? { stems } : {}) });
   if (!settings.editableRecording) {
     const file = path.join(settings.outputDir, `${name}.${ext}`);
+    // Long streams in parts (editable recordings stay one file: their timeline points into it).
+    options.segmentMinutes = settings.segmentMinutes || 0;
     await requireEngine().startOutput({ ...options, path: file });
-    return { file };
+    let verticalFile = null;
+    if (withVertical) {
+      verticalFile = path.join(settings.outputDir, `${name} (vertical).${ext}`);
+      try {
+        await requireEngine().startOutput(verticalOptions(verticalFile));
+        verticalWithMain = true;
+      } catch (err) {
+        verticalFile = null;
+        trace('vertical recording failed', String(err?.message || err));
+      }
+    }
+    return { file, verticalFile };
   }
   // Editable: everything in a folder of its own.
   const { EditableRecording } = require('./editable-recording');
   const folder = path.join(settings.outputDir, name);
   const file = path.join(folder, `${name}.${ext}`);
+  const verticalFile = withVertical ? path.join(folder, `${name} (vertical).${ext}`) : null;
   const rec = new EditableRecording({
     engine: requireEngine(),
     folder,
@@ -938,13 +1235,38 @@ ipcMain.handle('record:start', async () => {
     settings,
     collection: lastEngineCollection,
     audio: lastEngineAudio,
+    verticalFile,
     log: (what, details) => trace(what, details),
   });
-  const skipped = await rec.start((stems) => requireEngine().startOutput({ ...options, path: file, stems }));
+  const skipped = await rec.start(
+    (stems) => requireEngine().startOutput({ ...options, path: file, stems }),
+    (stems) => requireEngine().startOutput(verticalOptions(verticalFile, stems)),
+  );
+  verticalWithMain = rec.verticalStarted;
   editable = rec;
-  trace('editable recording', { folder, stems: rec.stems.length, sources: rec.isos.length });
-  return { file, editable: { folder, stems: rec.stems.length, sources: rec.isos.map((i) => i.name), skipped } };
+  trace('editable recording', { folder, stems: rec.stems.length, sources: rec.isos.length, vertical: rec.verticalStarted });
+  // How many videos the GPU's encoder makes at once now (one RTX card has one encoder chip): past
+  // about five at 1080p60 and up, it falls behind and every output drops frames.
+  let encodes = 0;
+  try {
+    encodes = (engine.getStatus().outputs || []).filter((o) => !['stopped', 'error'].includes(o.state)).length;
+  } catch {
+    encodes = 0;
+  }
+  if (encodes >= 6) trace('editable recording: heavy', { encodes });
+  return { file, verticalFile: rec.verticalStarted ? verticalFile : null, encodes, editable: { folder, stems: rec.stems.length, sources: rec.isos.map((i) => i.name), skipped, vertical: rec.verticalStarted } };
 });
+
+/** The vertical recording started by Start Recording (stopped with it). */
+let verticalWithMain = false;
+
+function outputRunning(id) {
+  try {
+    return (engine?.getStatus().outputs || []).some((o) => o.id === id && !['stopped', 'error'].includes(o.state));
+  } catch {
+    return false;
+  }
+}
 
 /** Finish the editable recording's own files and write its project (before the main file stops). */
 async function finishEditable() {
@@ -963,24 +1285,283 @@ async function finishEditable() {
 ipcMain.handle('record:stop', async () => {
   if (!engine) return null;
   const folder = await finishEditable();
-  const file = await engine.stopOutput('record');
-  return folder ? { file, folder } : { file };
+  const [file, verticalFile] = await Promise.all([
+    engine.stopOutput('record'),
+    verticalWithMain ? engine.stopOutput('record-v').catch(() => null) : null,
+  ]);
+  verticalWithMain = false;
+  return folder ? { file, folder, verticalFile } : { file, verticalFile };
 });
+
+// --- Twitch Enhanced Broadcasting (0.20) ------------------------------------------------------------
+const EB = require('./enhanced-broadcasting');
+let gpuCache = null;
+/** This PC's GPUs for Twitch: the Windows display-adapter registry keys, else Electron's GPU info. */
+async function listGpus() {
+  if (gpuCache) return gpuCache;
+  let gpus = [];
+  if (process.platform === 'win32') {
+    try {
+      const out = await new Promise((resolve, reject) => {
+        require('child_process').execFile('reg', ['query', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}', '/s'], { windowsHide: true, timeout: 8000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => (err && !stdout ? reject(err) : resolve(stdout)));
+      });
+      gpus = EB.parseRegGpus(out);
+    } catch {
+      gpus = [];
+    }
+  }
+  if (!gpus.length) {
+    try {
+      const info = await app.getGPUInfo('basic');
+      gpus = (info.gpuDevice || []).filter((d) => d.vendorId && d.vendorId !== 0x1414).map((d) => ({ model: d.deviceString || 'GPU', vendor_id: d.vendorId, device_id: d.deviceId, dedicated_video_memory: 0, shared_system_memory: 0, driver_version: d.driverVersion || undefined }));
+    } catch {
+      gpus = [];
+    }
+  }
+  gpuCache = gpus;
+  return gpus;
+}
+
+/** Ask Twitch which tracks to send. Throws EnhancedError (with .fallback) when it can't. */
+async function enhancedPlan(key) {
+  const v = lastEngineCollection?.vertical || {};
+  const vertical = settings.stream.dualFormat ? { width: Number(v.width) || 1080, height: Number(v.height) || 1920 } : null;
+  const post = EB.buildPost({
+    key,
+    version: app.getVersion(),
+    canvas: { width: settings.canvasWidth, height: settings.canvasHeight, fps: settings.fps },
+    vertical,
+    gpus: EB.orderGpus(await listGpus(), (() => { try { return engine?.getStatus().adapter; } catch { return ''; } })()),
+    maxTracks: settings.stream.maxTracks || null,
+    maxKbps: settings.stream.maxKbps || null,
+    vodTrack: (settings.vodTrack ?? -1) >= 0 && settings.vodTrack !== settings.streamTrack,
+  });
+  trace('enhanced broadcasting: asking Twitch', { canvases: post.preferences.canvases.length, gpus: post.capabilities.gpu?.map((g) => g.model) });
+  const config = await EB.getConfig(post, (url, o) => require('electron').net.fetch(url, o));
+  const plan = EB.planFrom(config, { key, canvas: { fps: settings.fps }, vertical, encoder: settings.encoder, rtmps: /^rtmps:/i.test(streamServer()) });
+  trace('enhanced broadcasting: plan', { tracks: plan.tracks, configId: plan.configId, warning: plan.warning ? 'yes' : 'no' });
+  return plan;
+}
+
+/**
+ * The stream's size when it's sent smaller than the canvas, or null for the canvas size.
+ * Auto: Twitch and Kick take 1080p at most without Enhanced Broadcasting, so a 1440p or 4K canvas
+ * goes out at 1080p (sharper at the same bitrate, and half the encoding work).
+ */
+function streamSize() {
+  const cw = settings.canvasWidth;
+  const ch = settings.canvasHeight;
+  const pick = settings.streamResolution || 'auto';
+  let h = null;
+  if (pick === '1080' || pick === '720') h = Number(pick);
+  else if (pick === 'auto' && ['twitch', 'kick', 'custom'].includes(settings.stream.service)) h = 1080;
+  if (!h || ch <= h) return null;
+  const even = (v) => Math.max(2, Math.round(v / 2) * 2);
+  return { width: even((h * cw) / ch), height: h };
+}
 
 ipcMain.handle('stream:start', async () => {
   const server = streamServer();
   const key = loadStreamKey();
   if (!server) throw new Error('Set your stream server in Settings → Stream.');
   if (!key) throw new Error('Add your stream key in Settings → Stream.');
+  const problems = [];
+  let enhanced = null;
+  if (settings.stream.service === 'twitch' && settings.stream.enhanced) {
+    try {
+      const plan = await enhancedPlan(key);
+      await requireEngine().startOutput({
+        id: 'stream',
+        url: plan.url,
+        encoder: settings.encoder,
+        bitrateKbps: plan.renditions[0].bitrateKbps,
+        audioBitrateKbps: plan.audioKbps || settings.audioBitrateKbps,
+        tracks: streamTracks(),
+        renditions: plan.renditions,
+      });
+      enhanced = { tracks: plan.tracks, warning: plan.warning, dual: plan.renditions.some((r) => r.canvas === 1) };
+    } catch (err) {
+      if (err instanceof EB.EnhancedError && err.fallback) {
+        trace('enhanced broadcasting: falling back', err.message);
+        problems.push(`Enhanced Broadcasting is off for this stream: ${err.message.replace(/\.?$/, '.')} Streaming the usual way`);
+      } else {
+        throw err;
+      }
+    }
+  }
+  if (!enhanced) {
+    const size = streamSize();
+    await requireEngine().startOutput({
+      id: 'stream',
+      url: `${server.replace(/\/+$/, '')}/${key}`,
+      encoder: settings.encoder,
+      bitrateKbps: settings.streamBitrateKbps,
+      audioBitrateKbps: settings.audioBitrateKbps,
+      tracks: streamTracks(),
+      // Smaller than the canvas: scaled down on the way out (the recording keeps the full size).
+      ...(size ? { renditions: [{ canvas: 0, width: size.width, height: size.height, fps: settings.fps, bitrateKbps: settings.streamBitrateKbps }] } : {}),
+    });
+    if (size) trace('stream: scaled', `${settings.canvasWidth}x${settings.canvasHeight} → ${size.width}x${size.height}`);
+  }
+  // Multistream: every switched-on destination goes live with the main stream. One that can't
+  // start (no key, refused) doesn't stop the others: its error shows in the stats panel.
+  for (const d of settings.destinations.filter((x) => x.enabled)) {
+    try {
+      await startDestination(d);
+    } catch (err) {
+      problems.push(`${d.name}: ${err.message || err}`);
+    }
+  }
+  if (settings.replay.autoStart && !outputRunning('replay')) startReplay().catch(() => {});
+  return { problems, enhanced };
+});
+
+/** Stream servers for the services Metrr knows (Kick gives each account its own: paste it). */
+const DESTINATION_SERVERS = { twitch: SERVICE_SERVERS.twitch, youtube: SERVICE_SERVERS.youtube };
+
+function cleanDestinations(list) {
+  const old = new Map(settings.destinations.map((d) => [d.id, d]));
+  return list.slice(0, 8).map((d, i) => {
+    const id = /^[a-z0-9]{4,16}$/.test(d.id) ? d.id : Math.random().toString(36).slice(2, 10);
+    const prev = old.get(id) || {};
+    const service = ['twitch', 'youtube', 'kick', 'custom'].includes(d.service) ? d.service : 'custom';
+    let keyEnc = prev.keyEnc || '';
+    if (typeof d.key === 'string' && d.key.trim()) keyEnc = seal(d.key.trim());
+    if (d.clearKey) keyEnc = '';
+    return {
+      id,
+      name: String(d.name || `Destination ${i + 1}`).slice(0, 40),
+      service,
+      server: String(d.server || '').trim().slice(0, 500),
+      keyEnc,
+      bitrateKbps: Math.round(Math.min(50000, Math.max(500, Number(d.bitrateKbps) || 6000))),
+      vertical: Boolean(d.vertical),
+      enabled: Boolean(d.enabled),
+    };
+  });
+}
+
+async function startDestination(d) {
+  const server = (DESTINATION_SERVERS[d.service] || d.server || '').trim();
+  const key = unseal(d.keyEnc);
+  if (!server) throw new Error('No server set');
+  if (!key) throw new Error('No stream key set');
   await requireEngine().startOutput({
-    id: 'stream',
+    id: `stream-${d.id}`,
     url: `${server.replace(/\/+$/, '')}/${key}`,
     encoder: settings.encoder,
-    bitrateKbps: settings.streamBitrateKbps,
+    bitrateKbps: d.bitrateKbps,
     audioBitrateKbps: settings.audioBitrateKbps,
-    tracks: streamTracks(),
+    tracks: [settings.streamTrack || 0],
+    vertical: d.vertical,
   });
+}
+
+/** Stop the main stream and every extra destination with it. */
+async function stopAllStreams() {
+  if (!engine) return null;
+  for (const d of settings.destinations) {
+    if (outputRunning(`stream-${d.id}`)) await engine.stopOutput(`stream-${d.id}`).catch(() => {});
+  }
+  return engine.stopOutput('stream');
+}
+
+ipcMain.handle('destination:start', async (_e, id) => {
+  const d = settings.destinations.find((x) => x.id === id);
+  if (!d) throw new Error('No such destination');
+  await startDestination(d);
 });
+ipcMain.handle('destination:stop', (_e, id) => (engine && outputRunning(`stream-${id}`) ? engine.stopOutput(`stream-${id}`) : null));
+
+// --- Replay buffer: keep the last N seconds, save them with a hotkey ----------------------------
+async function startReplay() {
+  await requireEngine().startOutput({
+    id: 'replay',
+    replaySeconds: settings.replay.seconds,
+    encoder: settings.encoder,
+    codec: settings.recordCodec || 'h264',
+    bitrateKbps: settings.bitrateKbps,
+    audioBitrateKbps: settings.audioBitrateKbps,
+    tracks: [settings.recordTracks[0] ?? 0],
+  });
+}
+ipcMain.handle('replay:start', () => startReplay());
+
+// --- Output health in the log (0.20.1) ---------------------------------------------------------------
+// Once a minute while anything is live or recording: each output's encoder, frames, drops and
+// bitrate, and how the renderer keeps up. Enough to tell an overloaded encoder from a slow network
+// after the fact.
+let healthSeen = {};
+setInterval(() => {
+  if (!engine) return;
+  let st;
+  try {
+    st = engine.getStatus();
+  } catch {
+    return;
+  }
+  const live = (st.outputs || []).filter((o) => !['stopped', 'error'].includes(o.state));
+  if (!live.length) {
+    healthSeen = {};
+    return;
+  }
+  const outs = live.map((o) => {
+    const before = healthSeen[o.id] || { frames: 0, dropped: 0 };
+    healthSeen[o.id] = { frames: o.frames, dropped: o.dropped };
+    return `${o.id} [${o.encoder}] ${o.state} · ${Math.round(o.kbps)} kbps · +${o.frames - before.frames} frames, +${o.dropped - before.dropped} dropped (total ${o.dropped})`;
+  });
+  trace('health', `render ${(st.renderFps || 0).toFixed(1)}/${st.fps} fps, ${(st.frameMs || 0).toFixed(1)} ms, lagged ${st.laggedFrames || 0} · ${outs.join(' | ')}`);
+}, 60000).unref?.();
+
+// --- Virtual camera (0.20, Windows 11) --------------------------------------------------------------
+const VCAM_DLL = () => path.join(path.dirname(enginePath || path.join(__dirname, '..', 'engine', 'engine.node')), 'metrr_vcam.dll');
+ipcMain.handle('virtualcam:start', async () => {
+  if (process.platform !== 'win32') throw new Error('The virtual camera is only on Windows 11 for now.');
+  await requireEngine().startOutput({ id: 'virtualcam', encoder: 'auto', bitrateKbps: 1000, tracks: [] });
+  trace('virtual camera: started');
+  return true;
+});
+ipcMain.handle('virtualcam:stop', () => (engine ? engine.stopOutput('virtualcam') : null));
+/** Register the camera DLL (dev builds; the installer does this). Windows asks for admin. */
+ipcMain.handle('virtualcam:install', async () => {
+  if (process.platform !== 'win32') throw new Error('Windows only.');
+  const dll = VCAM_DLL();
+  if (!fs.existsSync(dll)) throw new Error('metrr_vcam.dll isn\'t next to the engine. Build the engine again (npm run build:engine).');
+  const arg = `'/s','"${dll.replace(/'/g, "''")}"'`;
+  await new Promise((resolve, reject) => {
+    require('child_process').execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `$p = Start-Process -FilePath regsvr32.exe -ArgumentList ${arg} -Verb RunAs -Wait -PassThru; exit $p.ExitCode`], { windowsHide: true }, (err) => (err ? reject(new Error(err.code === 1223 || /cancel/i.test(String(err.message)) ? 'Cancelled.' : `regsvr32 failed (${err.code ?? err.message}).`)) : resolve()));
+  });
+  trace('virtual camera: registered', dll);
+  // Windows' camera service can't read files inside a user folder.
+  return { dll, userFolder: /\\Users\\/i.test(dll) };
+});
+
+ipcMain.handle('replay:stop', () => (engine && outputRunning('replay') ? engine.stopOutput('replay') : null));
+ipcMain.handle('replay:save', async () => {
+  if (!outputRunning('replay')) throw new Error('Start the replay buffer first.');
+  const file = path.join(settings.outputDir, 'Replays', `Replay ${timestamp()}.mp4`);
+  const saved = await requireEngine().saveReplay('replay', file);
+  const cutline = settings.replay.openInCutline ? openInCutline(saved) : null;
+  return { file: saved, cutline };
+});
+
+/** Cutline's .exe: the one set in Settings, or where its installer puts it. */
+function cutlineExe() {
+  const set = settings.replay.cutlinePath;
+  const guesses = [set, process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'Cutline', 'Cutline.exe'), process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'Cutline', 'Cutline.exe')].filter(Boolean);
+  return guesses.find((p) => fs.existsSync(p)) || null;
+}
+function openInCutline(file) {
+  const exe = cutlineExe();
+  if (!exe) return 'Cutline wasn\u2019t found. Set where it is in Settings \u2192 Output.';
+  try {
+    require('node:child_process').spawn(exe, [file], { detached: true, stdio: 'ignore' }).unref();
+    return 'opened';
+  } catch (err) {
+    return `Couldn\u2019t open Cutline: ${err.message}`;
+  }
+}
+ipcMain.handle('replay:open-cutline', (_e, file) => openInCutline(String(file)));
 
 /** The stream's audio: the live mix, plus Twitch's VOD track when it's on (sent as a second
  *  audio track, the Enhanced RTMP multitrack layout Twitch and OBS 30.2+ use). */
@@ -991,7 +1572,7 @@ function streamTracks() {
   return twitch && vod >= 0 && vod !== live ? [live, vod] : [live];
 }
 
-ipcMain.handle('stream:stop', () => (engine ? engine.stopOutput('stream') : null));
+ipcMain.handle('stream:stop', () => stopAllStreams());
 
 // --- Vertical canvas (Shorts / TikTok): its own stream and recording -------------------------
 const VERTICAL_SERVERS = { youtube: 'rtmp://a.rtmp.youtube.com/live2' };
@@ -1022,6 +1603,8 @@ ipcMain.handle('vrecord:start', async () => {
     path: file,
     container: ext,
     encoder: settings.encoder,
+    codec: settings.recordCodec || 'h264',
+    segmentMinutes: settings.segmentMinutes || 0,
     bitrateKbps: settings.bitrateKbps,
     audioBitrateKbps: settings.audioBitrateKbps,
     tracks: settings.recordTracks.length ? settings.recordTracks : [0],
@@ -1070,16 +1653,67 @@ const FILE_KINDS = {
   html: { title: 'Choose a local web page', name: 'Web page', extensions: ['html', 'htm'] },
   text: { title: 'Choose a text file', name: 'Text', extensions: ['txt'] },
   sound: { title: 'Choose sounds for the soundboard', name: 'Sounds', extensions: ['mp3', 'wav', 'ogg', 'flac', 'm4a', 'aac', 'opus', 'webm'] },
+  recording: { title: 'Choose recordings to turn into MP4', name: 'MKV recordings', extensions: ['mkv'] },
+  cutline: { title: 'Find Cutline.exe', name: 'Cutline', extensions: ['exe'] },
+  alertImage: { title: 'Choose an image, GIF or video for the alert', name: 'Images and videos', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'webm', 'mp4'] },
 };
 ipcMain.handle('dialog:open', async (_e, kind, multi) => {
   const k = FILE_KINDS[kind];
   if (!k) return [];
   const result = await dialog.showOpenDialog(win, {
     title: k.title,
+    ...(kind === 'recording' ? { defaultPath: settings.outputDir } : {}),
     properties: multi ? ['openFile', 'multiSelections'] : ['openFile'],
     filters: [{ name: k.name, extensions: k.extensions }, { name: 'All files', extensions: ['*'] }],
   });
   return result.canceled ? [] : result.filePaths;
+});
+
+// --- Recordings: open the folder, MKV → MP4 -----------------------------------------------------
+
+ipcMain.handle('recordings:open', async () => {
+  fs.mkdirSync(settings.outputDir, { recursive: true });
+  const err = await shell.openPath(settings.outputDir);
+  if (err) throw new Error(err);
+});
+
+/** Copy MKV recordings into MP4 files next to them (no re-encoding; the MKV is kept). */
+ipcMain.handle('recordings:remux', async (event, files) => {
+  const list = (Array.isArray(files) ? files : []).filter((f) => typeof f === 'string' && /\.mkv$/i.test(f)).slice(0, 50);
+  const results = [];
+  for (const [i, input] of list.entries()) {
+    let output = input.replace(/\.mkv$/i, '.mp4');
+    for (let n = 2; fs.existsSync(output); n++) output = input.replace(/\.mkv$/i, ` (${n}).mp4`);
+    event.sender.send('recordings:remux-progress', { index: i, total: list.length, file: input });
+    try {
+      const r = await requireEngine().remux(input, output);
+      results.push({ input, output, ok: true, seconds: r.seconds });
+    } catch (err) {
+      fs.rmSync(`${output}.part`, { force: true });
+      results.push({ input, ok: false, error: String(err?.message || err) });
+    }
+  }
+  trace('remux', results.map((r) => ({ ok: r.ok, error: r.error })));
+  return results;
+});
+
+// --- Stats panel: what the whole app is using ------------------------------------------------
+
+let lastCpu = null;
+ipcMain.handle('app:metrics', async () => {
+  // CPU: every Metrr process (window, GPU, helpers), as a share of the whole PC.
+  const metrics = app.getAppMetrics();
+  const cpu = metrics.reduce((sum, m) => sum + (m.cpu?.percentCPUUsage || 0), 0);
+  const memoryMB = metrics.reduce((sum, m) => sum + (m.memory?.workingSetSize || 0), 0) / 1024;
+  let diskFreeGB = null;
+  try {
+    const st = await fs.promises.statfs(settings.outputDir);
+    diskFreeGB = (st.bavail * st.bsize) / 1024 ** 3;
+  } catch {
+    /* folder missing or not supported */
+  }
+  lastCpu = cpu;
+  return { cpu, memoryMB, diskFreeGB, outputDir: settings.outputDir, cores: require('node:os').cpus().length };
 });
 
 ipcMain.handle('windows:list', async () => {
@@ -1126,6 +1760,7 @@ ipcMain.handle('output:reveal', (_e, file) => {
 
 const pkg = require('../package.json');
 const { Updater } = require('./updater');
+const { isNewer } = require('./version');
 
 const UPDATE_EVERY_MS = 6 * 60 * 60 * 1000;
 const updater = new Updater({ ...(pkg.updates || {}), version: pkg.version, build: pkg.buildStamp || '' });
@@ -1154,12 +1789,38 @@ ipcMain.handle('app:about', () => ({
 ipcMain.handle('app:open-site', () => shell.openExternal('https://metrrstudio.com'));
 ipcMain.handle('update:state', () => updater.state);
 ipcMain.handle('update:check', () => updater.check().catch((err) => ({ status: 'error', error: err.message })));
-ipcMain.handle('update:install', () => {
+const updateMarker = path.join(app.getPath('userData'), 'update-pending.json');
+
+ipcMain.handle('update:install', async () => {
   if (outputsBusy()) return { ok: false, reason: 'Stop streaming and recording first, then restart to update.' };
-  if (!updater.installAndRestart()) return { ok: false, reason: 'The update isn’t ready yet.' };
-  // Quit normally so the engine finishes cleanly; the installer reopens Metrr when it's done.
+  if (updater.state.status !== 'ready') return { ok: false, reason: 'The update isn’t ready yet.' };
+  if (!(await updater.installAndRestart(updateMarker))) return { ok: false, reason: updater.state.error || 'Couldn’t start the installer.' };
+  // Quit normally so the engine finishes cleanly; the installer waits for that, installs, and
+  // reopens Metrr.
   setTimeout(() => app.quit(), 300);
   return { ok: true };
+});
+
+/** After an update attempt: did it go in? (Shown once, on the next start.) */
+ipcMain.handle('update:result', async () => {
+  let marker;
+  try {
+    marker = JSON.parse(await fs.promises.readFile(updateMarker, 'utf8'));
+  } catch {
+    return null;
+  }
+  await fs.promises.rm(updateMarker, { force: true }).catch(() => {});
+  if (!marker?.to) return null;
+  if (!isNewer({ version: marker.to, build: marker.toBuild || '' }, { version: pkg.version, build: pkg.buildStamp || '' })) return { ok: true, version: pkg.version };
+  // Still on the old version: say why, from the installer's own log.
+  let detail = '';
+  try {
+    const lines = (await fs.promises.readFile(marker.log, 'utf8')).split(/\r?\n/).filter(Boolean);
+    detail = lines.filter((l) => /error|abort|cancel|fail|denied/i.test(l)).slice(-3).join(' ') || lines.slice(-2).join(' ');
+  } catch {
+    detail = 'The installer didn’t run (the admin prompt may have been cancelled).';
+  }
+  return { ok: false, version: marker.to, detail: detail.slice(0, 400), log: marker.log };
 });
 
 function scheduleUpdateChecks() {
@@ -1186,9 +1847,15 @@ app.whenReady().then(async () => {
     vertical: { ...defaultSettings().vertical, ...(saved.vertical || {}) },
     streamInfo: { ...defaultSettings().streamInfo, ...(saved.streamInfo || {}) },
     features: saved.features && typeof saved.features === 'object' ? saved.features : {},
+    replay: { ...defaultSettings().replay, ...(saved.replay || {}) },
+    profiles: Array.isArray(saved.profiles) && saved.profiles.length ? saved.profiles : defaultSettings().profiles,
+    // People who already used Metrr before the wizard existed don't get it pushed on them.
+    setupDone: saved.setupDone ?? Boolean(saved.stream),
+    destinations: Array.isArray(saved.destinations) ? saved.destinations : [],
   };
   await startEngine();
   createWindow();
+  community.start();
   startRemote();
   scheduleUpdateChecks();
   app.on('activate', () => {
@@ -1210,7 +1877,7 @@ const SHUTDOWN_LIMIT_MS = 10_000;
 function liveOutputs() {
   if (!engine || !gpu) return [];
   try {
-    const busy = (engine.getStatus().outputs || []).filter((o) => !['stopped', 'error'].includes(o.state));
+    const busy = (engine.getStatus().outputs || []).filter((o) => !['stopped', 'error'].includes(o.state) && o.id !== 'virtualcam');
     return [...new Set(busy.map((o) => (o.id === 'stream' ? 'streaming' : 'recording')))];
   } catch {
     return [];

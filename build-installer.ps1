@@ -131,7 +131,7 @@ if (-not $SkipTests) {
       if ($llvm) { $env:LIBCLANG_PATH = $llvm }
     }
     $env:PATH = "$(Join-Path $Root 'third_party\ffmpeg\bin');$env:PATH"
-    Run 'cargo' @('test', '--release', '--lib')
+    Run 'cargo' @('test', '--profile', 'fasttest', '--lib')
   } finally { Pop-Location }
 }
 

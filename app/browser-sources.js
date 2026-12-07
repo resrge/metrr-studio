@@ -9,6 +9,9 @@ const path = require('node:path');
 // Built-in widgets (countdown, clock, stopwatch, counter) are a local page fed with their settings.
 const WIDGET_URL = 'metrr-widget:';
 const WIDGET_PAGE = path.join(__dirname, 'widgets', 'widget.html');
+// Chat box, alerts, goal bars and the subathon timer (0.17): fed live by community.js.
+const COMMUNITY_URL = 'metrr-community:';
+const COMMUNITY_PAGE = path.join(__dirname, 'widgets', 'community.html');
 
 const PARTITION = 'persist:metrr-browser-sources';
 
@@ -19,6 +22,7 @@ function toUrl(raw) {
   const url = String(raw || '').trim();
   if (!url) return 'about:blank';
   if (url === WIDGET_URL) return pathToFileURL(WIDGET_PAGE).href;
+  if (url === COMMUNITY_URL) return pathToFileURL(COMMUNITY_PAGE).href;
   if (/^[a-zA-Z]:[\\/]/.test(url) || url.startsWith('/') || url.startsWith('\\\\')) return pathToFileURL(url).href;
   if (/^(https?|file):/i.test(url)) return url;
   return `https://${url}`;
@@ -135,6 +139,10 @@ class BrowserSources {
     wc.on('did-finish-load', () => {
       this.applyCss(page, true);
       this.pushWidget(page);
+      if (page.desc.url === COMMUNITY_URL && this.opts.communitySnapshot) {
+        const json = JSON.stringify({ channel: 'community:snapshot', data: this.opts.communitySnapshot() });
+        wc.executeJavaScript(`window.metrrFeed && window.metrrFeed(${json})`).catch(() => {});
+      }
     });
     wc.on('render-process-gone', () => {
       // Bring a crashed page back on its own.
@@ -157,6 +165,15 @@ class BrowserSources {
     if (old.muted !== desc.muted) wc.setAudioMuted(Boolean(desc.muted));
     if (old.css !== desc.css) this.applyCss(page, false);
     if (JSON.stringify(old.widget) !== JSON.stringify(desc.widget)) this.pushWidget(page);
+  }
+
+  /** Live chat / alerts / goals for the community pages. */
+  pushFeed(channel, data) {
+    const json = JSON.stringify({ channel, data });
+    for (const page of this.pages.values()) {
+      if (page.desc.url !== COMMUNITY_URL || page.win.isDestroyed()) continue;
+      page.win.webContents.executeJavaScript(`window.metrrFeed && window.metrrFeed(${json})`).catch(() => {});
+    }
   }
 
   /** Hand a widget page its settings (it keeps time on its own from there). */

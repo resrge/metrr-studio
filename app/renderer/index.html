@@ -5,6 +5,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https:;" />
   <title>Metrr Studio</title>
   <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="../shared/multiview.css" />
 </head>
 <body>
   <header class="topbar">
@@ -43,6 +44,10 @@
         <div class="stage" id="stage">
           <canvas id="preview" width="960" height="540"></canvas>
           <div class="overlay" id="overlay"></div>
+          <button class="stage-lock" id="lockPreview" title="Lock the preview: nothing on the canvas can be dragged or resized by accident (you can still pick sources and edit them in Properties)">
+            <svg viewBox="0 0 16 16"><rect x="3.5" y="7" width="9" height="7" rx="1.5"/><path class="shackle" d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>
+            <span>Locked</span>
+          </button>
           <div class="stage-empty" id="stageEmpty" hidden>
             <div class="stage-empty-title">This scene is empty</div>
             <div class="stage-empty-text">Add a source with the <strong>+</strong> button under Sources.</div>
@@ -130,6 +135,8 @@
       <div class="dock-head">
         <span>Sources</span>
         <div class="dock-tools">
+          <button class="icon-btn" id="undoBtn" title="Undo (Ctrl+Z)" disabled><svg viewBox="0 0 16 16"><path d="M5.5 4L2.5 7l3 3"/><path d="M2.5 7h7a4 4 0 0 1 0 8H7"/></svg></button>
+          <button class="icon-btn" id="redoBtn" title="Redo (Ctrl+Y)" disabled><svg viewBox="0 0 16 16"><path d="M10.5 4l3 3-3 3"/><path d="M13.5 7h-7a4 4 0 0 0 0 8H9"/></svg></button>
           <div class="menu-wrap">
             <button class="icon-btn" id="sourceAdd" title="Add source">
               <svg viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></svg>
@@ -157,6 +164,11 @@
               <button data-add="widget:deaths">Death counter</button>
               <button data-add="widget:counter">Counter</button>
               <button data-add="widget:giveaway">Giveaway 🎉</button>
+              <div class="menu-group">Community (Twitch)</div>
+              <button data-add="widget:chatbox">Chat box</button>
+              <button data-add="widget:alerts">Alerts</button>
+              <button data-add="widget:goal">Goal bar</button>
+              <button data-add="widget:subathon">Subathon timer</button>
               <div id="widgetTemplateMenu"></div>
               <div class="menu-group">Other</div>
               <button data-add="browser">Browser (alerts, widgets, web pages)</button>
@@ -284,7 +296,7 @@
           <label class="field check wide" data-for="browser" title="Alert sounds play through your speakers, so your Desktop Audio strip puts them on stream"><span>&nbsp;</span><span class="check-row"><input id="pPageMuted" type="checkbox" /> Mute page audio</span></label>
 
           <!-- Widgets -->
-          <div class="field full widget-now" data-for="widget" data-wx="giveaway"><span>Showing now</span>
+          <div class="field full widget-now" data-for="widget" data-wx="giveaway chatbox alerts goal subathon"><span>Showing now</span>
             <div class="widget-now-row">
               <span id="pWNow" class="widget-readout"></span>
               <div class="btn-row">
@@ -295,7 +307,7 @@
               </div>
             </div>
           </div>
-          <label class="field full" data-for="widget"><span id="pWTextLabel">Text</span><input id="pWText" type="text" spellcheck="false" /></label>
+          <label class="field full" data-for="widget" data-wx="chatbox alerts"><span id="pWTextLabel">Text</span><input id="pWText" type="text" spellcheck="false" /></label>
           <!-- Giveaway -->
           <label class="field wide" data-for="widget" data-w="giveaway" title="Viewers join from this channel's chat; no login needed"><span>Twitch channel</span><input id="pGChannel" type="text" spellcheck="false" placeholder="your channel name" /></label>
           <label class="field" data-for="widget" data-w="giveaway"><span>Chat keyword</span><input id="pGKeyword" type="text" spellcheck="false" placeholder="!enter" /></label>
@@ -315,7 +327,8 @@
             <div class="gw-list" id="pGList"></div>
             <button class="link-btn" id="pGForget" hidden>Forget past winners</button>
           </div>
-          <div class="field full prop-note" data-for="widget" id="pWTokens"></div>
+          <div class="field full prop-note" data-for="widget" data-wx="chatbox alerts" id="pWTokens"></div>
+            <div class="field full community-props" data-for="widget" data-w="chatbox alerts goal subathon" id="pCommunity"></div>
           <label class="field wide" data-for="widget" data-w="countdown"><span>Count down</span>
             <select id="pWMode"><option value="duration">For a length of time</option><option value="until">Until a time of day</option></select></label>
           <label class="field" data-for="widget" data-w="countdown" data-mode="duration" title="Like 5:00, 1:30:00, 90s or 10m"><span>Length</span><input id="pWDuration" type="text" spellcheck="false" placeholder="5:00" /></label>
@@ -345,7 +358,7 @@
           <label class="field check full" data-for="widget" data-w="stopwatch" title="Resets and starts when you go live, stops when the stream ends"><span>&nbsp;</span><span class="check-row"><input id="pWAutoLive" type="checkbox" /> Start when I go live, stop when the stream ends</span></label>
           <label class="field" data-for="widget" data-w="counter"><span>Count</span><input id="pWCount" type="number" step="1" /></label>
           <label class="field" data-for="widget" data-w="counter"><span>Step</span><input id="pWStep" type="number" step="1" min="1" /></label>
-          <div class="field full" data-for="widget"><span>Hotkeys (work while you're in a game)</span>
+          <div class="field full" data-for="widget" data-wx="chatbox alerts goal subathon"><span>Hotkeys (work while you're in a game)</span>
             <div class="hotkey-grid">
               <label><span id="pWKeyMainLabel">Start / pause</span><input id="pWKeyMain" class="hotkey" type="text" readonly placeholder="Click, then press keys" /></label>
               <label data-w="counter giveaway"><span id="pWKeyAltLabel">−</span><input id="pWKeyAlt" class="hotkey" type="text" readonly placeholder="Click, then press keys" /></label>
@@ -371,7 +384,7 @@
           <label class="field" data-for="widget"><span>Background</span><span class="color-check"><input id="pWBgOn" type="checkbox" /><input id="pWBg" type="color" /></span></label>
           <label class="field" data-for="widget"><span>Background %</span><input id="pWBgAlpha" type="number" min="0" max="100" /></label>
           <label class="field" data-for="widget"><span>Corners</span><input id="pWRadius" type="number" min="0" max="999" /></label>
-          <label class="field" data-for="widget" data-wx="giveaway"><span>Align</span>
+          <label class="field" data-for="widget" data-wx="giveaway chatbox goal"><span>Align</span>
             <select id="pWAlign"><option value="left">Left</option><option value="center">Center</option><option value="right">Right</option></select></label>
           <label class="field" data-for="widget" title="The widget's box; text shrinks to fit inside it"><span>Box width</span><input id="pWWidth" type="number" min="16" max="7680" /></label>
           <label class="field" data-for="widget"><span>Box height</span><input id="pWHeight" type="number" min="16" max="4320" /></label>
@@ -521,7 +534,13 @@
       <button class="btn rec" id="recordBtn">Start Recording</button>
       <div class="ctl-grid">
         <button class="btn" id="shotBtn">Screenshot</button>
+        <div class="replay-ctl" id="replayCtl">
+          <button class="btn toggle-btn" id="replayToggle" title="Keep the last seconds in memory, ready to save">Replay</button>
+          <button class="btn primary" id="replaySave" title="Save the replay" hidden>Save</button>
+        </div>
+        <button class="btn toggle-btn" id="vcamToggle" title="Virtual camera: show the program as &quot;Metrr Virtual Camera&quot; in Zoom, Discord, Teams and browsers (Windows 11)">VirtualCam</button>
         <button class="btn toggle-btn" id="verticalToggle" title="A second, upright canvas for Shorts / TikTok / Reels, made from the same scenes">Vertical</button>
+        <button class="btn toggle-btn" id="multiviewBtn" title="Multiview: every scene at once, live. Click one to switch (Ctrl+M)">Multiview</button>
         <button class="btn toggle-btn" id="studioBtn" title="Studio Mode: edit a scene in Preview, then send it to Program with Transition">Studio</button>
         <button class="btn" id="settingsBtn">Settings</button>
       </div>
@@ -540,12 +559,17 @@
     </div>
   </div>
 
+  <div class="stats-panel" id="statsPanel" hidden>
+    <div class="stats-head"><span>Stats</span><button class="icon-btn tiny" id="statsClose" title="Close"><svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg></button></div>
+    <div class="stats-grid" id="statsGrid"></div>
+    <div class="stats-outputs" id="statsOutputs"></div>
+  </div>
   <footer class="statusbar">
     <span id="statGpu">GPU —</span>
     <span class="sep"></span>
     <span id="statCanvas">Canvas —</span>
     <span class="sep"></span>
-    <span id="statRender">Render —</span>
+    <button class="stat-render" id="statRender" title="Show stats: frames, CPU, memory, outputs, disk space">Render —</button>
     <button class="stat-cams" id="statCams" hidden title="Cameras kept on"></button>
     <span class="status-msg" id="statusMsg"></span>
   </footer>
@@ -875,6 +899,18 @@
           </div>
         </div>
         <div class="modal-note" id="sKeyHint"></div>
+        <div class="eb-box" id="sEnhancedBox" hidden>
+          <label class="check-row"><input type="checkbox" id="sEnhanced" /> <b>Enhanced Broadcasting</b></label>
+          <div class="modal-note">Metrr sends several qualities itself (on your GPU) instead of Twitch making them, so every viewer gets a sharp picture. Twitch picks the tracks for your PC and connection each time you go live.</div>
+          <label class="check-row" id="sDualRow"><input type="checkbox" id="sDualFormat" /> Dual Format: also send the vertical canvas, shown to viewers on Twitch mobile</label>
+          <div class="field-row">
+            <label class="field"><span>Most video tracks</span>
+              <select id="sMaxTracks"><option value="0">Auto (Twitch decides)</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option></select>
+            </label>
+            <label class="field"><span>Most total bitrate (kbps, 0 = auto)</span><input id="sMaxKbps" type="number" min="0" max="100000" step="500" /></label>
+          </div>
+          <div class="modal-note" id="sEnhancedNote"></div>
+        </div>
       </div>
 
       <div class="modal-body" data-panel="output" hidden>
@@ -883,6 +919,14 @@
         </label>
         <div class="field-row">
           <label class="field"><span>Stream bitrate (kbps)</span><input id="sStreamBitrate" type="number" min="500" max="50000" step="250" /></label>
+          <label class="field"><span>Stream resolution</span>
+            <select id="sStreamRes" title="Recordings keep the canvas size; this is only what's sent live">
+              <option value="auto">Auto (1080p at most for Twitch and Kick)</option>
+              <option value="canvas">Same as the canvas</option>
+              <option value="1080">1080p</option>
+              <option value="720">720p</option>
+            </select>
+          </label>
           <label class="field"><span>Stream audio track</span>
             <select id="sStreamTrack"></select>
           </label>
@@ -907,6 +951,24 @@
               <option value="mkv">MKV (safe if the PC crashes)</option>
             </select>
           </label>
+          <label class="field" title="HEVC and AV1 look as good at about half the size. Older editors and phones may not play AV1.">
+            <span>Recording codec</span>
+            <select id="sCodec">
+              <option value="h264">H.264 (plays everywhere)</option>
+              <option value="hevc">HEVC / H.265 (smaller files)</option>
+              <option value="av1">AV1 (smallest files)</option>
+            </select>
+          </label>
+          <label class="field" title="Long streams in parts, so one crash or full disk can't take the whole recording. Recording never stops between parts.">
+            <span>Split recordings</span>
+            <select id="sSegments">
+              <option value="0">No, one file</option>
+              <option value="30">Every 30 minutes</option>
+              <option value="60">Every hour</option>
+              <option value="120">Every 2 hours</option>
+              <option value="240">Every 4 hours</option>
+            </select>
+          </label>
         </div>
         <div class="field"><span>Audio tracks in recordings</span>
           <div class="track-checks" id="sRecordTracks"></div>
@@ -915,6 +977,7 @@
           <span>&nbsp;</span>
           <span class="check-row"><input type="checkbox" id="sEditable" /> Editable recording (for Cutline)</span>
         </label>
+        <label class="check-row editable-sub"><input type="checkbox" id="sEditableLive" /> While you're live, record sources on their own only when they're on stream (recording without streaming records them the whole time)</label>
         <div class="modal-note editable-note">Each recording gets its own folder: the recording, plus every mixer strip on its own audio track, every capture (screen, game, window, camera, capture card) as its own video (untick <b>Record on its own</b> on a source to leave it out), the images and text your scenes showed, and a timeline of every scene change. In Cutline each one lands on its own layer and track. Overlays aren't recorded as video, so long streams stay small.</div>
         <div class="field"><span>Save recordings and screenshots to</span>
           <div class="path-row">
@@ -922,6 +985,35 @@
             <button class="btn small" id="sOutputChange">Change</button>
           </div>
         </div>
+        <div class="btn-row">
+          <button class="btn small" id="sShowRecordings">Show recordings</button>
+          <button class="btn small" id="sRemux" title="Copies MKV recordings into MP4 files without re-encoding: takes seconds, loses nothing, and keeps the MKV">Turn MKV recordings into MP4…</button>
+        </div>
+        <div class="field-hint" id="sRemuxStatus"></div>
+        <div class="settings-subhead">Replay buffer</div>
+        <div class="field-row">
+          <label class="field"><span>Keep the last</span>
+            <select id="sReplaySeconds">
+              <option value="15">15 seconds</option>
+              <option value="30">30 seconds</option>
+              <option value="60">1 minute</option>
+              <option value="120">2 minutes</option>
+              <option value="300">5 minutes</option>
+            </select>
+          </label>
+          <label class="field"><span>Save replay hotkey</span>
+            <input type="text" id="sReplayKey" readonly placeholder="Click, then press keys" />
+          </label>
+        </div>
+        <label class="field check"><span>&nbsp;</span><span class="check-row"><input type="checkbox" id="sReplayAuto" /> Start the replay buffer when I go live</span></label>
+        <label class="field check"><span>&nbsp;</span><span class="check-row"><input type="checkbox" id="sReplayCutline" /> Open saved replays in Cutline</span></label>
+        <div class="field"><span>Cutline</span>
+          <div class="path-row">
+            <span class="path" id="sCutlinePath">Found automatically</span>
+            <button class="btn small" id="sCutlineChange">Choose…</button>
+          </div>
+        </div>
+        <div class="field-hint">Replays are saved as MP4 in the Replays folder, using the recording codec and quality. Save one with the hotkey, the Replay button, a Stream Deck key, or the remote API (<code>{"op":"replay"}</code>).</div>
       </div>
 
       <div class="modal-body" data-panel="video" hidden>
@@ -996,6 +1088,8 @@
         <label class="field" id="vsServerField"><span>Server URL</span><input id="vsServer" type="text" spellcheck="false" placeholder="rtmp://…" /></label>
         <label class="field"><span>Stream key</span><input id="vsKey" type="password" spellcheck="false" autocomplete="off" /></label>
         <label class="field"><span>Bitrate (kbps)</span><input id="vsBitrate" type="number" min="500" max="50000" step="500" /></label>
+        <label class="check-row"><input type="checkbox" id="vsRecordWithMain" /> Record the vertical canvas too when I start recording</label>
+        <div class="field-hint">Saved next to the main recording as “(vertical)”. With Editable recording on, it goes in the same folder with its own project, sharing the separate camera and gameplay files; Cutline asks which version you want to edit.</div>
       </div>
 
       <div class="modal-body" data-panel="features" hidden>
@@ -1059,5 +1153,15 @@
   <script src="renderer.js"></script>
   <script src="extras.js"></script>
   <script src="info.js"></script>
+  <script src="tools.js"></script>
+  <script src="../shared/chat-core.js"></script>
+  <script src="../shared/chat-render.js"></script>
+  <script src="../shared/chat-view.js"></script>
+  <script src="community.js"></script>
+  <script src="outputs.js"></script>
+  <script src="../shared/setup-recommend.js"></script>
+  <script src="setup.js"></script>
+  <script src="../shared/multiview-view.js"></script>
+  <script src="multiview.js"></script>
 </body>
 </html>

@@ -17,15 +17,17 @@ const crypto = require('crypto');
 
 const DEFAULT_APPS = {
   // Twitch → dev.twitch.tv/console: a Public app with Device Code Grant Flow on.
-  twitchClientId: '',
+  twitchClientId: 'n2y0fppqjj96xcy7v8tl06yxhycrhe',
   // Kick → kick.com/settings/developer: the app whose secret lives in server/metrr-auth/config.php.
   kickClientId: '',
   // Where server/metrr-auth is hosted (no trailing slash).
   kickHelperUrl: 'https://metrrstudio.com/auth',
 };
 
-const TWITCH_SCOPES = 'channel:manage:broadcast';
-const KICK_SCOPES = 'user:read channel:read channel:write';
+// Chat, alerts and goals (0.17, community.js) ride on the same sign-in.
+const TWITCH_SCOPES = ['channel:manage:broadcast', ...require('./community').SCOPES].join(' ');
+// chat:write + moderation (0.20): chatting and moderating Kick chat from Metrr.
+const KICK_SCOPES = 'user:read channel:read channel:write chat:write moderation:ban moderation:chat_message:manage';
 const KICK_PORT = 47821;
 const KICK_REDIRECT = `http://localhost:${KICK_PORT}/callback`;
 
@@ -133,7 +135,7 @@ class StreamInfo {
           onDone?.(e);
           return;
         }
-        const token = { platform: 'twitch', access: tok.access_token, refresh: tok.refresh_token, expiresAt: Date.now() + (tok.expires_in || 3600) * 1000 };
+        const token = { platform: 'twitch', access: tok.access_token, refresh: tok.refresh_token, expiresAt: Date.now() + (tok.expires_in || 3600) * 1000, scopes: Array.isArray(tok.scope) ? tok.scope : TWITCH_SCOPES.split(' ') };
         try {
           const me = await this.twitchApi(token, 'GET', '/users');
           token.userId = me.data[0].id;
@@ -219,7 +221,7 @@ class StreamInfo {
             redirect_uri: KICK_REDIRECT,
             code_verifier: verifier,
           });
-        const token = { platform: 'kick', access: tok.access_token, refresh: tok.refresh_token, expiresAt: Date.now() + (tok.expires_in || 3600) * 1000 };
+        const token = { platform: 'kick', access: tok.access_token, refresh: tok.refresh_token, expiresAt: Date.now() + (tok.expires_in || 3600) * 1000, scopes: String(tok.scope || KICK_SCOPES).split(/[\s,]+/).filter(Boolean) };
         const me = await this.kickApi(token, 'GET', '/users');
         token.userId = me.data?.[0]?.user_id;
         token.login = me.data?.[0]?.name || '';
@@ -289,7 +291,7 @@ class StreamInfo {
       this.saveToken(null);
       throw new StreamInfoError('Your sign-in ran out. Sign in again in Settings → Channel.');
     }
-    const next = { ...tok, access: r.access_token, refresh: r.refresh_token || tok.refresh, expiresAt: Date.now() + (r.expires_in || 3600) * 1000 };
+    const next = { ...tok, access: r.access_token, refresh: r.refresh_token || tok.refresh, expiresAt: Date.now() + (r.expires_in || 3600) * 1000, ...(Array.isArray(r.scope) ? { scopes: r.scope } : typeof r.scope === 'string' && r.scope ? { scopes: r.scope.split(/[\s,]+/) } : {}) };
     this.saveToken(next);
     return next;
   }

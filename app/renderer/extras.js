@@ -49,6 +49,7 @@ function engineExtras(item, flatId) {
     if (item.hideAnim?.kind) out.hideAnim = { kind: item.hideAnim.kind, ms: clamp(Number(item.hideAnim.ms) || 400, 50, 5000) };
   }
   if (item.vertical) out.vertical = { transform: item.vertical.transform || defaultTransform(), visible: item.vertical.visible !== false };
+  if (item.hideOnMain) out.mainHidden = true;
   return out;
 }
 
@@ -286,7 +287,7 @@ function renderExtras(item) {
   if (layer) return;
   const r = raw(item);
   r.effects ||= [];
-  const sig = JSON.stringify([r.id, r.effects.map((f) => [f.kind, f.enabled]), [...fxOpen], state.settings.features, verticalOn(), Boolean(item.vertical), item.vertical?.visible, isGenerator(item)]);
+  const sig = JSON.stringify([r.id, r.effects.map((f) => [f.kind, f.enabled]), [...fxOpen], state.settings.features, verticalInUse(), Boolean(item.vertical), item.vertical?.visible, Boolean(r.hideOnMain), isGenerator(item)]);
   // Same layout as last time: leave the controls alone (rebuilding would break a slider drag).
   if (sig === extrasSig && box.childElementCount) {
     syncVerticalFields(item);
@@ -297,7 +298,7 @@ function renderExtras(item) {
   if (isGenerator(item)) box.appendChild(generatorSection(item));
   box.appendChild(effectsSection(r));
   if (featureOn('move')) box.appendChild(animSection(r));
-  if (verticalOn()) box.appendChild(verticalSection(item));
+  if (verticalInUse()) box.appendChild(verticalSection(item));
 }
 
 function section(title, hint) {
@@ -466,6 +467,11 @@ function animSection(item) {
 // ---------------------------------------------------------------------------
 
 const verticalOn = () => Boolean(state.collection?.vertical?.enabled);
+/** The vertical canvas is in use: its pane is on, or it goes to Twitch with Dual Format. */
+const verticalInUse = () => verticalOn() || Boolean(state.settings?.stream?.enhanced && state.settings?.stream?.dualFormat);
+/** Which canvases an item shows on: 'both', 'main' or 'vertical'. */
+const showOn = (r) => (r.hideOnMain ? 'vertical' : r.vertical?.visible === false ? 'main' : 'both');
+window.showOn = showOn;
 const vSize = () => {
   const v = state.collection?.vertical || {};
   return { w: v.width || 1080, h: v.height || 1920 };
@@ -484,15 +490,20 @@ function verticalSection(item) {
   const s = section('Vertical canvas', item.vertical ? 'Placed on its own' : 'Follows the main layout, fitted to the width');
   const body = s.querySelector('.x-body');
   const r = raw(item);
-  const vis = document.createElement('label');
-  vis.className = 'check-row';
-  vis.innerHTML = '<input type="checkbox" /> Show on vertical';
-  vis.querySelector('input').checked = r.vertical?.visible !== false;
-  vis.querySelector('input').addEventListener('change', (e) => {
-    r.vertical = { transform: r.vertical?.transform || { ...verticalTransform(r) }, visible: e.target.checked };
-    changed();
-  });
-  body.appendChild(vis);
+  // Which canvases it's on: both, the main one only, or the vertical one only (an image just for
+  // mobile viewers, say).
+  const where = document.createElement('div');
+  where.className = 'seg show-on';
+  where.title = 'Show this source on both canvases, or only one';
+  for (const [k, label] of [['both', 'Both canvases'], ['main', 'Main only'], ['vertical', 'Vertical only']]) {
+    const b = document.createElement('button');
+    b.className = `btn small${showOn(r) === k ? ' on' : ''}`;
+    b.dataset.showOn = k;
+    b.textContent = label;
+    b.addEventListener('click', () => setShowOn(r, k));
+    where.appendChild(b);
+  }
+  body.appendChild(where);
   const presets = document.createElement('div');
   presets.className = 'btn-row';
   for (const [k, label, title] of [
@@ -531,6 +542,20 @@ function verticalSection(item) {
   queueMicrotask(() => syncVerticalFields(item));
   return s;
 }
+
+function setShowOn(r, k) {
+  const onVertical = k !== 'main';
+  if (onVertical && !r.vertical) {
+    // Following the main layout stays that way unless it had been hidden from vertical.
+  } else {
+    r.vertical = { transform: r.vertical?.transform || { ...verticalTransform(r) }, visible: onVertical };
+  }
+  if (k === 'vertical') r.hideOnMain = true;
+  else delete r.hideOnMain;
+  if (k === 'vertical' && !verticalOn()) showMessage('Shown on the vertical canvas only (it goes to Twitch mobile with Dual Format). Turn on Vertical to see and place it.');
+  changed();
+}
+window.setShowOn = setShowOn;
 
 function syncVerticalFields(item) {
   const box = $('pExtras');
@@ -636,7 +661,7 @@ function renderVerticalOverlay() {
   let drag = null;
   ov?.addEventListener('pointerdown', (e) => {
     const item = selectedItem();
-    if (!item || !e.target.closest('.sel-box')) return;
+    if (!item || !e.target.closest('.sel-box') || state.collection.previewLocked) return;
     const r = raw(item);
     const rect = ov.getBoundingClientRect();
     const { w: vw } = vSize();
@@ -743,6 +768,7 @@ function renderVerticalSettings() {
   $('vsKey').value = '';
   $('vsKey').placeholder = v.hasKey ? 'Saved (encrypted). Type to replace.' : 'Paste the stream key for your vertical stream';
   $('vsBitrate').value = String(v.bitrateKbps || 6000);
+  $('vsRecordWithMain').checked = v.recordWithMain !== false;
   $('vsServerField').hidden = (v.service || 'youtube') === 'youtube';
   $('vsHint').textContent = VERTICAL_HINTS[v.service || 'youtube'];
   const { w, h } = vSize();
@@ -764,6 +790,7 @@ async function vertSettingsPatch(patch) {
 $('vsService')?.addEventListener('change', (e) => vertSettingsPatch({ service: e.target.value }));
 $('vsServer')?.addEventListener('change', (e) => vertSettingsPatch({ server: e.target.value.trim() }));
 $('vsKey')?.addEventListener('change', (e) => e.target.value.trim() && vertSettingsPatch({ key: e.target.value.trim() }));
+$('vsRecordWithMain')?.addEventListener('change', (e) => vertSettingsPatch({ recordWithMain: e.target.checked }));
 $('vsBitrate')?.addEventListener('change', (e) => vertSettingsPatch({ bitrateKbps: clamp(Number(e.target.value) || 6000, 500, 50000) }));
 $('vsSize')?.addEventListener('change', (e) => {
   const [w, h] = e.target.value.split('x').map(Number);

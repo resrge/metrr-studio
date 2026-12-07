@@ -370,6 +370,11 @@ function pushScene({ cut = false } = {}) {
   requestAnimationFrame(() => {
     pushQueued = false;
     if (!state.ready) return;
+    // The engine answered before extras.js loaded (it describes sources): try again in a moment.
+    if (typeof engineSourceOf !== 'function') {
+      setTimeout(pushScene, 50);
+      return;
+    }
     // Every scene goes to the engine so captures keep running across scene switches.
     const cutNow = state.forceCut;
     state.forceCut = false;
@@ -385,7 +390,7 @@ function pushScene({ cut = false } = {}) {
         // Paused after a crash: not sent to the engine until you turn it back on.
         .filter((i) => !isPausedSource(i))
         // Gradient / Noise sources whose feature is switched off aren't drawn.
-        .filter((i) => !engineSkips(i))
+        .filter((i) => typeof engineSkips !== 'function' || !engineSkips(i)) // extras.js may still be loading
         .map((i) => {
         const out = { id: i.id, name: i.name, source: engineSourceOf(i), transform: i.transform, visible: i.visible, ...engineExtras(i, i.id) };
         if (i.cornerRadius > 0) out.cornerRadius = Math.min(2000, Number(i.cornerRadius));
@@ -403,12 +408,14 @@ function pushScene({ cut = false } = {}) {
       transition: base,
       keepCameras: keepCamerasForEngine(),
       vertical: { enabled: verticalOn(), width: vSize().w, height: vSize().h },
+      multiview: typeof window.multiviewForEngine === 'function' ? window.multiviewForEngine() : { enabled: false }, // multiview.js may still be loading
     });
     window.studio.setCollection(json).catch((e) => showMessage(cleanError(e), 'error'));
     sendRemoteState();
     followSceneMix();
     syncHotkeys();
     syncChat();
+    if (typeof window.syncMultiview === 'function') window.syncMultiview();
   });
 }
 
@@ -454,6 +461,7 @@ function saveSoon() {
 
 /** Call after any model change. */
 function changed({ lists = true, props = true } = {}) {
+  if (typeof historyNote === 'function') historyNote();
   sendRemoteState();
   pushScene();
   saveSoon();
@@ -532,7 +540,7 @@ const mediaStripKey = () =>
 // frames (Studio Mode only) go to the main canvas.
 window.studio.onPreviewFrame((frame) => {
   // The vertical canvas's frames are painted by its own pane (extras.js), never here.
-  if (frame.vertical) return;
+  if (frame.vertical || frame.multiview) return; // multiview.js paints the scene grid
   if (frame.studio) {
     if (studioOn()) state.pendingFrame = frame;
   } else if (studioOn()) {
@@ -634,6 +642,7 @@ function renderLists() {
       <span class="src-kind">${ICONS[itemKind(item)] || ''}</span>
       <span class="name"></span>
       ${child && overrideOf(bundleItem, raw(item)) ? '<span class="here-tag" title="Placed separately in this scene">this scene</span>' : ''}
+      ${typeof window.showOn === 'function' && window.showOn(raw(item)) !== 'both' ? `<span class="canvas-tag" title="${window.showOn(raw(item)) === 'vertical' ? 'Only on the vertical canvas' : 'Only on the main canvas'}">${window.showOn(raw(item)) === 'vertical' ? 'V only' : 'Main only'}</span>` : ''}
       ${bundle && scenesUsingBundle(bundle.id).length > 1 ? `<span class="shared-tag" title="Used by ${scenesUsingBundle(bundle.id).length} scenes; edits here change them all">shared ×${scenesUsingBundle(bundle.id).length}</span>` : ''}
       ${err ? '<span class="warn-dot"></span>' : ''}
       <button class="item-btn${item.locked ? ' on' : ''}" data-act="lock" title="${item.locked ? 'Unlock' : 'Lock'}">${item.locked ? ICONS.lock : ICONS.unlock}</button>
@@ -1984,7 +1993,13 @@ const WIDGET_TEMPLATES = {
   deaths: { name: 'Death counter', widget: 'counter', text: 'Deaths: {count}', look: 'outline', size: 64, width: 700, height: 120 },
   counter: { name: 'Counter', widget: 'counter', text: 'Count: {count}', look: 'outline', size: 64, width: 700, height: 120 },
   giveaway: { name: 'Giveaway', widget: 'giveaway', text: 'GIVEAWAY', look: 'giveaway', width: 1280, height: 720 },
+  // Community (0.17): fed live from your Twitch chat and events
+  chatbox: { name: 'Chat box', widget: 'chatbox', text: '', look: 'clean', size: 28, width: 640, height: 900, style: { shadow: true, bold: false } },
+  alerts: { name: 'Alerts', widget: 'alerts', text: '', look: 'clean', size: 60, width: 1200, height: 640, style: { shadow: true, bold: true, glowColor: '#9146ffff' } },
+  goal: { name: 'Goal bar', widget: 'goal', text: 'Follower goal', look: 'clean', size: 34, width: 900, height: 130, style: { shadow: true, bold: true, glowColor: '#9146ffff' } },
+  subathon: { name: 'Subathon timer', widget: 'subathon', text: 'SUBATHON', doneText: 'Subathon over!', look: 'clean', size: 110, width: 820, height: 260, style: { shadow: true, bold: true, glowColor: '#ffd166ff' } },
 };
+const COMMUNITY_KINDS = new Set(['chatbox', 'alerts', 'goal', 'subathon']);
 
 const WIDGET_TOKENS = {
   countdown: '{time} is the time left.',
@@ -1992,6 +2007,8 @@ const WIDGET_TOKENS = {
   clock: '{time} is the time, {date} the date, {weekday} the day.',
   counter: '{count} is the count.',
   giveaway: '{count} is the number of entries.',
+  goal: 'The title shows above the bar.',
+  subathon: 'Shown under the time while it runs.',
 };
 
 /** A fresh widget source from a built-in template (or one of yours). */
@@ -2035,6 +2052,33 @@ function newWidgetSource(tpl) {
     drawAt: null,
     drawMs: 6000,
     pastWinners: [],
+    // Community overlays
+    goalType: 'followers',
+    target: 100,
+    maxMessages: 30,
+    fadeAfter: 0,
+    from: 'bottom',
+    bubbles: false,
+    hideBots: true,
+    bots: 'nightbot, streamelements, streamlabs, moobot, fossabot, wizebot, sery_bot, kofistreambot, soundalerts, botrixoficial',
+    hideCommands: false,
+    platform: 'all',
+    platformMarks: true,
+    effect: 'none',
+    crawlTilt: 30,
+    fadeDepth: 45,
+    floatSeconds: 9,
+    smooth: false,
+    showEvents: true,
+    showBadges: true,
+    cosmetics: true,
+    pronouns: true,
+    animated: true,
+    use7tv: true,
+    useBttv: true,
+    useFfz: true,
+    animation: 'pop',
+    showMessage: true,
     style: { font: '', size: tpl.size ?? 96, italic: false, align: 'center', outlineColor: '#000000ff', shadowColor: '#000000aa', glowColor: '#2ad8ffff', ...look, ...(tpl.style || {}) },
   };
 }
@@ -2049,7 +2093,7 @@ function widgetTemplateOf(src) {
 /** What the engine and the page get: a browser source pointing at the built-in widget page. */
 function engineSource(src) {
   if (src.type !== 'widget') return src;
-  return { type: 'browser', id: src.id, url: 'metrr-widget:', width: src.width, height: src.height, css: '', muted: true, widget: src };
+  return { type: 'browser', id: src.id, url: COMMUNITY_KINDS.has(src.widget) ? 'metrr-community:' : 'metrr-widget:', width: src.width, height: src.height, css: '', muted: true, widget: src };
 }
 
 /** Every widget source, once each (a widget in a bundle is one source however many scenes show it). */
@@ -2141,6 +2185,7 @@ function syncHotkeys() {
   }
   for (const pad of soundPads()) if (pad.hotkey) list.push({ accel: pad.hotkey, id: `pad|${pad.id}` });
   if (state.collection.soundboard?.stopKey) list.push({ accel: state.collection.soundboard.stopKey, id: 'pad|*stop' });
+  if (state.settings?.replay?.hotkey) list.push({ accel: state.settings.replay.hotkey, id: 'app|replay' });
   const key = JSON.stringify(list);
   if (key === hotkeyKey) return;
   hotkeyKey = key;
@@ -2191,6 +2236,10 @@ window.studio.onHotkey((ids) => runHotkeys(ids));
 
 function runHotkeys(ids) {
   for (const id of ids) {
+    if (id === 'app|replay') {
+      if (typeof saveReplay === 'function') saveReplay();
+      continue;
+    }
     const [pageId, action] = id.split('|');
     if (pageId === 'pad') {
       if (action === '*stop') {
@@ -2293,6 +2342,7 @@ function renderWidgetProps(item) {
   }
   P('pWTextLabel').textContent = src.widget === 'giveaway' ? 'Title' : 'Text';
   if (src.widget === 'giveaway') renderGiveawayProps(src);
+  if (COMMUNITY_KINDS.has(src.widget) && typeof renderCommunityProps === 'function') renderCommunityProps(item);
   setValue('pWText', src.text ?? '');
   P('pWTokens').textContent = `${WIDGET_TOKENS[src.widget] || ''} Type them into the text, e.g. “${WIDGET_TEMPLATES[{ countdown: 'starting', stopwatch: 'uptime', clock: 'clock', counter: 'deaths' }[src.widget]]?.text || ''}”.`;
   P('pWMode').value = src.mode || 'duration';
@@ -3087,8 +3137,8 @@ function itemAt(p) {
   // Sources inside visible bundles can be grabbed directly on the canvas.
   const items = currentScene()
     .items.flatMap((i) => (i.source.type === 'bundle' ? (i.visible ? (bundleOf(i)?.items || []).map((c) => viewOf(i, c)) : []) : i.source.type === 'scene' ? [] : [i]))
-    .filter((i) => i.visible);
-  if (sel && sel.visible && !['bundle', 'scene'].includes(sel.source.type) && hitTest(sel, p)) return sel;
+    .filter((i) => i.visible && !i.hideOnMain); // vertical-only sources aren't on this canvas
+  if (sel && sel.visible && !sel.hideOnMain && !['bundle', 'scene'].includes(sel.source.type) && hitTest(sel, p)) return sel;
   return [...items].reverse().find((i) => hitTest(i, p)) || null;
 }
 
@@ -3117,7 +3167,7 @@ function renderOverlay(guides = []) {
   if (!state.collection) return; // can fire (via ResizeObserver) before the collection loads
   const item = selectedItem();
   const k = viewScale();
-  const box = item && itemBox(item);
+  const box = item && !raw(item).hideOnMain && itemBox(item); // vertical-only: selected in the vertical pane
   if (box) {
     const el = document.createElement('div');
     el.className = `sel-box${item.locked ? ' locked' : ''}`;
@@ -3127,7 +3177,7 @@ function renderOverlay(guides = []) {
     el.style.height = `${Math.abs(box.h) * k}px`;
     el.style.transform = `rotate(${box.rot}deg)`;
     // Resize handles only for unrotated, unlocked items in Phase 1a.
-    if (!item.locked && box.rot % 360 === 0) {
+    if (!item.locked && !state.collection.previewLocked && box.rot % 360 === 0) {
       for (const h of ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']) {
         const hd = document.createElement('div');
         hd.className = 'handle';
@@ -3159,7 +3209,8 @@ els.overlay.addEventListener('mousedown', (e) => {
   const handle = e.target.closest('.handle')?.dataset.h;
   const sel = selectedItem();
 
-  if (handle && sel) {
+  const locked = Boolean(state.collection.previewLocked);
+  if (handle && sel && !locked) {
     state.drag = { mode: 'resize', handle, start: p, item: sel, box: itemBox(sel), crop: croppedSize(sel) };
     e.preventDefault();
     return;
@@ -3168,7 +3219,7 @@ els.overlay.addEventListener('mousedown', (e) => {
   const hit = itemAt(p);
 
   state.selectedId = hit ? hit.id : null;
-  if (hit && !hit.locked) {
+  if (hit && !hit.locked && !locked) {
     state.drag = { mode: 'move', start: p, item: hit, orig: { ...hit.transform }, box: itemBox(hit) };
   }
   renderLists();
@@ -3257,7 +3308,7 @@ window.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
     reorder(item, e.key === 'ArrowUp' ? (e.shiftKey ? 'front' : 'forward') : e.shiftKey ? 'back' : 'backward');
     e.preventDefault();
-  } else if (moves[e.key] && !item.locked) {
+  } else if (moves[e.key] && !item.locked && !state.collection.previewLocked) {
     item.transform.x += moves[e.key][0];
     item.transform.y += moves[e.key][1];
     changed({ lists: false });
@@ -3449,6 +3500,8 @@ async function runRemote(cmd) {
     }
     case 'screenshot':
       return { file: await takeScreenshot() };
+    case 'replay':
+      return { file: await saveReplay() };
     default:
       throw new Error(`Unknown command “${cmd.op}”.`);
   }
@@ -3515,6 +3568,10 @@ const MENU_HELP = {
   'widget:deaths': 'A death counter you bump with a hotkey.',
   'widget:counter': 'Any number you count up or down with hotkeys.',
   'widget:giveaway': 'Chat types !enter; draw a winner with a slot-reel finish. No login.',
+  'widget:chatbox': 'Your Twitch chat on stream, with 7TV, BTTV and FFZ emotes, badges and name paints.',
+  'widget:alerts': 'Follows, subs, gifts, bits and raids. Set the words, image and sound in Settings → Alerts.',
+  'widget:goal': 'A bar that fills toward a follower, sub or bits goal.',
+  'widget:subathon': 'Counts down, and subs, gifts and bits add time. Start it from its Properties.',
   browser: 'A web page: alerts, chat boxes, widgets from other services.',
   text: 'Words on screen, typed or read live from a text file.',
   color: 'A solid colour block, for backgrounds and bars.',
@@ -4890,6 +4947,9 @@ async function toggleRecording() {
         const parts = [`${e.stems} audio ${e.stems === 1 ? 'strip' : 'strips'} on ${e.stems === 1 ? 'its own track' : 'their own tracks'}`];
         if (e.sources.length) parts.push(`${e.sources.join(', ')} on ${e.sources.length === 1 ? 'its' : 'their'} own`);
         showMessage(`Editable recording: ${parts.join(', ')}${e.skipped.length ? `. Not recorded on its own: ${e.skipped.join('; ')}` : ''}`, e.skipped.length ? 'error' : '');
+        if (r.encodes >= 6) {
+          showMessage(`Heads up: ${r.encodes} videos are being encoded at once (the stream, the recording and each source on its own). That can be more than one GPU encoder keeps up with, and then frames drop. Untick “Record on its own” on sources you won't edit, or turn off Editable recording.`, 'error');
+        }
       } else {
         showMessage(`Recording to ${baseName(file)}`);
       }
@@ -4924,11 +4984,14 @@ async function toggleStream({ ask = true } = {}) {
       showMessage('Stream ended', 'ok');
     } else {
       els.brInput.value = String(state.settings.streamBitrateKbps);
-      await window.studio.startStream();
+      const started = await window.studio.startStream();
       state.streaming = true;
       els.livePill.classList.add('connecting');
       els.liveLabel.textContent = 'CONNECTING';
-      showMessage('Connecting to the server…');
+      const eb = started?.enhanced;
+      showMessage(eb ? `Enhanced Broadcasting: ${eb.tracks.length} tracks${eb.dual ? ' (Dual Format)' : ''} · ${eb.tracks.join(' · ')}` : 'Connecting to the server…');
+      if (eb?.warning) showMessage(`Twitch: ${eb.warning}`);
+      if (started?.problems?.length) showMessage(`Live, but: ${started.problems.join(' · ')}`, 'error');
     }
   } catch (err) {
     showMessage(cleanError(err), 'error');
@@ -4987,6 +5050,7 @@ function selectTab(name) {
   for (const p of els.settingsModal.querySelectorAll('[data-panel]')) p.hidden = p.dataset.panel !== name;
   if (name === 'about') renderAbout();
   if (name === 'backups') renderBackups();
+  if (name === 'alerts' && window.renderAlertsPanel) window.renderAlertsPanel();
 }
 $('settingsTabs').addEventListener('click', (e) => {
   const tab = e.target.closest('[data-tab]')?.dataset.tab;
@@ -5375,6 +5439,24 @@ function renderVodHint() {
       : `Every mixer strip is on Track ${vod + 1}, so the VOD will sound the same as live. Turn Track ${vod + 1} off on your music strip.`;
   }
 }
+/** Settings → Stream: Enhanced Broadcasting is a Twitch thing; Dual Format needs it. */
+function renderEnhanced() {
+  const twitch = $('sService').value === 'twitch';
+  $('sEnhancedBox').hidden = !twitch;
+  const on = $('sEnhanced').checked;
+  $('sDualFormat').disabled = !on;
+  $('sMaxTracks').disabled = !on;
+  $('sMaxKbps').disabled = !on;
+  const note = $('sEnhancedNote');
+  const enc = $('sEncoder')?.value;
+  const parts = [];
+  if (on && enc === 'x264') parts.push('Twitch wants a GPU encoder (NVIDIA, AMD or Intel) for Enhanced Broadcasting; set Video encoder to Auto or your GPU under Output.');
+  if (on && $('sDualFormat').checked) parts.push(`The vertical canvas (${state.collection?.vertical?.width || 1080}×${state.collection?.vertical?.height || 1920}) goes out with your stream even when its pane is hidden. Lay it out with the Vertical button.`);
+  if (on) parts.push('If Twitch can’t set it up when you go live, Metrr streams the usual way and tells you why.');
+  note.textContent = parts.join(' ');
+  note.hidden = !parts.length;
+}
+['sEnhanced', 'sDualFormat', 'sService'].forEach((id) => $(id).addEventListener('change', renderEnhanced));
 $('sVodTrack').addEventListener('change', renderVodHint);
 $('sStreamTrack').addEventListener('change', renderVodHint);
 $('sService').addEventListener('change', renderVodHint);
@@ -5385,6 +5467,11 @@ async function openSettings(tab = 'stream') {
   $('sNote').textContent = '';
   $('sService').value = s.stream.service;
   $('sServer').value = s.stream.server || '';
+  $('sEnhanced').checked = Boolean(s.stream.enhanced);
+  $('sDualFormat').checked = Boolean(s.stream.dualFormat);
+  $('sMaxTracks').value = String(s.stream.maxTracks || 0);
+  $('sMaxKbps').value = String(s.stream.maxKbps || 0);
+  renderEnhanced();
   $('sKey').value = '';
   $('sKey').type = 'password';
   $('sKeyShow').textContent = 'Show';
@@ -5392,6 +5479,7 @@ async function openSettings(tab = 'stream') {
   renderServiceFields();
 
   $('sStreamBitrate').value = String(s.streamBitrateKbps);
+  $('sStreamRes').value = s.streamResolution || 'auto';
   $('sStreamTrack').innerHTML = [0, 1, 2, 3, 4, 5].map((t) => `<option value="${t}">Track ${t + 1}</option>`).join('');
   $('sStreamTrack').value = String(s.streamTrack || 0);
   $('sVodTrack').innerHTML =
@@ -5401,7 +5489,11 @@ async function openSettings(tab = 'stream') {
   renderVodHint();
   $('sQuality').value = String(s.bitrateKbps);
   $('sFormat').value = s.recordFormat || 'mp4';
+  $('sCodec').value = s.recordCodec || 'h264';
+  $('sSegments').value = String(s.segmentMinutes || 0);
+  if (typeof fillReplaySettings === 'function') fillReplaySettings(s);
   $('sEditable').checked = Boolean(s.editableRecording);
+  $('sEditableLive').checked = s.editableOnlyLive !== false;
   fillTrackChecks($('sRecordTracks'), s.recordTracks || [0]);
   $('sOutput').textContent = ltr(s.outputDir);
   $('sOutput').title = s.outputDir;
@@ -5422,7 +5514,8 @@ async function openSettings(tab = 'stream') {
     state.encoders = await window.studio.listEncoders();
   }
   enc.innerHTML = '<option value="auto">Auto (best available)</option>';
-  for (const e of state.encoders) {
+  // The encoder setting is per brand (NVENC / AMF / QuickSync / software); codecs are separate.
+  for (const e of state.encoders.filter((x) => !x.codec || x.codec === 'h264')) {
     const opt = document.createElement('option');
     opt.value = e.id;
     opt.textContent = e.available ? e.name : `${e.name} (not available on this PC)`;
@@ -5430,6 +5523,13 @@ async function openSettings(tab = 'stream') {
     enc.appendChild(opt);
   }
   enc.value = s.encoder || 'auto';
+  // Which codecs this PC can record (any encoder for it works).
+  for (const opt of $('sCodec').options) {
+    const ok = opt.value === 'h264' || state.encoders.some((e) => e.codec === opt.value && e.available);
+    opt.disabled = !ok;
+    opt.textContent = opt.textContent.replace(/ \(not on this PC\)$/, '') + (ok ? '' : ' (not on this PC)');
+  }
+  if ($('sCodec').selectedOptions[0]?.disabled) $('sCodec').value = 'h264';
 }
 
 els.settingsBtn.addEventListener('click', () => openSettings('stream'));
@@ -5451,51 +5551,70 @@ $('sApply').addEventListener('click', async () => {
     fps: Number($('sFps').value),
     bitrateKbps: Number($('sQuality').value),
     recordFormat: $('sFormat').value,
+    recordCodec: $('sCodec').value,
+    segmentMinutes: Number($('sSegments').value) || 0,
+    ...(typeof replaySettingsPatch === 'function' ? replaySettingsPatch() : {}),
     editableRecording: $('sEditable').checked,
+    editableOnlyLive: $('sEditableLive').checked,
     recordTracks: recordTracks.length ? recordTracks : [0],
     encoder: $('sEncoder').value || 'auto',
     streamBitrateKbps: clamp(Number($('sStreamBitrate').value) || 6000, 500, 50000),
+    streamResolution: $('sStreamRes').value,
     streamTrack: Number($('sStreamTrack').value) || 0,
     vodTrack: Number($('sVodTrack').value),
-    stream: { service: $('sService').value, server: $('sServer').value.trim(), key: $('sKey').value },
+    stream: {
+      service: $('sService').value,
+      server: $('sServer').value.trim(),
+      key: $('sKey').value,
+      enhanced: $('sEnhanced').checked,
+      dualFormat: $('sDualFormat').checked,
+      maxTracks: Number($('sMaxTracks').value) || 0,
+      maxKbps: Number($('sMaxKbps').value) || 0,
+    },
   };
   const oldW = state.settings.canvasWidth;
   const oldH = state.settings.canvasHeight;
   $('sApply').disabled = true;
   try {
     const res = await window.studio.updateSettings(patch);
-    // Keep the layout looking the same on a new canvas size.
-    if (res.settings.canvasWidth !== oldW || res.settings.canvasHeight !== oldH) {
-      const kx = res.settings.canvasWidth / oldW;
-      const ky = res.settings.canvasHeight / oldH;
-      for (const scene of state.collection.scenes) {
-        for (const item of scene.items) {
-          const t = item.transform;
-          t.x *= kx;
-          t.y *= ky;
-          t.scaleX *= kx;
-          t.scaleY *= ky;
-          if (item.source.type === 'color' && item.source.width === oldW && item.source.height === oldH) {
-            item.source = { ...item.source, width: res.settings.canvasWidth, height: res.settings.canvasHeight };
-            t.scaleX /= kx;
-            t.scaleY /= ky;
-          }
-        }
-      }
-    }
-    state.settings = res.settings;
-    applyEngineInfo(res.gpu, res.startError);
-    els.stage.style.aspectRatio = `${canvasW()} / ${canvasH()}`;
-    els.stage.style.setProperty('--ar', String(canvasW() / canvasH()));
+    adoptSettings(res, oldW, oldH);
     els.settingsModal.hidden = true;
-    changed();
-    pushAudio();
   } catch (err) {
     showMessage(cleanError(err), 'error');
   } finally {
     $('sApply').disabled = false;
   }
 });
+
+/** New settings from main (Apply, a profile switch, the setup wizard): keep the layout looking
+ *  the same on a new canvas size, and refresh what depends on them. */
+function adoptSettings(res, oldW, oldH) {
+    // Keep the layout looking the same on a new canvas size.
+  if (res.settings.canvasWidth !== oldW || res.settings.canvasHeight !== oldH) {
+    const kx = res.settings.canvasWidth / oldW;
+    const ky = res.settings.canvasHeight / oldH;
+    for (const scene of state.collection.scenes) {
+      for (const item of scene.items) {
+        const t = item.transform;
+        t.x *= kx;
+        t.y *= ky;
+        t.scaleX *= kx;
+        t.scaleY *= ky;
+        if (item.source.type === 'color' && item.source.width === oldW && item.source.height === oldH) {
+          item.source = { ...item.source, width: res.settings.canvasWidth, height: res.settings.canvasHeight };
+          t.scaleX /= kx;
+          t.scaleY /= ky;
+        }
+      }
+    }
+  }
+  state.settings = res.settings;
+  applyEngineInfo(res.gpu, res.startError);
+  els.stage.style.aspectRatio = `${canvasW()} / ${canvasH()}`;
+  els.stage.style.setProperty('--ar', String(canvasW() / canvasH()));
+  changed();
+  pushAudio();
+}
 
 // ---------------------------------------------------------------------------
 // Status polling
@@ -5513,6 +5632,8 @@ async function pollStatus() {
 
   els.statCanvas.textContent = `Canvas ${s.canvasWidth}×${s.canvasHeight} @ ${s.fps}`;
   els.statRender.textContent = `Render ${s.renderFps.toFixed(1)} fps · ${s.frameMs.toFixed(1)} ms${s.laggedFrames ? ` · ${s.laggedFrames} lagged` : ''}`;
+  if (typeof renderStats === 'function') renderStats(s);
+  if (typeof window.onOutputsStatus === 'function') window.onOutputsStatus(s);
   const rec = s.outputs.find((o) => o.id === 'record');
   const live = s.outputs.find((o) => o.id === 'stream');
   els.recTime.textContent = formatDuration(rec?.seconds || 0);
@@ -5676,6 +5797,7 @@ function applyEngineInfo(gpu, startError) {
   state.pausedAudio = new Set(state.crashedLastTime && !suspects.length ? state.collection.audio.filter((x) => x.kind === 'app').map((x) => x.id) : []);
   if (!state.collection.transition) state.collection.transition = defaultTransition(); // from 1c
   migrateSceneMixes(); // 0.10 scene mixes → 0.15 scene audio
+  if (typeof historyReset === 'function') historyReset();
   applyEngineInfo(info.engine.gpu, info.engine.startError);
   window.studio.about().then((about) => ($('versionBadge').textContent = `v${about.version}`));
   [state.cameras, state.audioDevices, state.audioApps] = await Promise.all([
@@ -5700,6 +5822,12 @@ function applyEngineInfo(gpu, startError) {
   if (state.ready && !info.engine.captureSupported) {
     showMessage(`Display capture and recording aren't available on ${info.platform} yet; image and color sources work.`);
   }
+  // After "Restart to update": say whether it went in (and why not, if it didn't).
+  window.studio.updateResult?.().then((r) => {
+    if (!r) return;
+    if (r.ok) showMessage(`Updated to Metrr Studio ${r.version}.`);
+    else showMessage(`The update to ${r.version} didn't install. ${r.detail} You can run the installer from Settings → About → Check for updates.`, 'error');
+  });
   // Last, so it's the message you see.
   if (suspects.length) {
     const names = [...new Set(suspects.map((x) => `“${x.label}”`))];

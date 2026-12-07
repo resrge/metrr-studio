@@ -252,6 +252,7 @@ function render(ctx) {
       title = 'Transition';
       break;
     case 'screenshot':
+    case 'replay':
       title = '';
       break;
     default:
@@ -293,6 +294,9 @@ async function press(ctx, action, s) {
     case 'screenshot':
       cmd = { op: 'screenshot' };
       break;
+    case 'replay':
+      cmd = { op: 'replay' };
+      break;
     default:
   }
   if (!cmd) return;
@@ -301,5 +305,5 @@ async function press(ctx, action, s) {
     toSD({ event: 'showAlert', context: ctx });
     return;
   }
-  if (['pad', 'screenshot', 'transition'].includes(kind(action))) toSD({ event: 'showOk', context: ctx });
+  if (['pad', 'screenshot', 'replay', 'transition'].includes(kind(action))) toSD({ event: 'showOk', context: ctx });
 }

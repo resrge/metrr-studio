@@ -56,6 +56,7 @@ toggles: leave it out to flip, or send `true` / `false`.
 | `{ "op": "stopSounds" }` | Stop every sound pad |
 | `{ "op": "bitrate", "delta": 500 }` | Change the live bitrate (or `"kbps": 8000`) |
 | `{ "op": "screenshot" }` | Save a screenshot; the answer has the file path |
+| `{ "op": "replay" }` | Save the replay buffer (the last 15 s to 5 min) as an MP4; the answer has the file path. The buffer must be running (Replay button, or "Start the replay buffer when I go live") |
 | `{ "op": "ping" }` | Answers `{ "op": "pong" }` |
 
 Answer: `{ "op": "result", "re": <id>, "ok": true, "result": … }` or `"ok": false, "error": "…"`.

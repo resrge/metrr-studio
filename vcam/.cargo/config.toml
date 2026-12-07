@@ -1,0 +1,4 @@
+# Link the MSVC C runtime statically: the camera DLL runs in Windows' camera service and
+# mustn't depend on the Visual C++ Redistributable being installed.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

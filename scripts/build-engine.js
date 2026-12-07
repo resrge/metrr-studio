@@ -87,6 +87,24 @@ async function main() {
   }
 
   console.log(`\nEngine ready (${profile}): ${path.relative(process.cwd(), target)}`);
+
+  // The virtual camera (Windows 11): its own DLL, put next to the engine. The installer registers
+  // it (regsvr32); a dev build can do that from Settings → Output → Install virtual camera.
+  if (process.platform === 'win32') {
+    const vcamDir = path.join(__dirname, '..', 'vcam');
+    const vcam = spawnSync('cargo', ['build', ...(debug ? [] : ['--release'])], { cwd: vcamDir, stdio: 'inherit', shell: true, env });
+    if (vcam.status !== 0) {
+      console.error('\nThe virtual camera DLL didn\'t build (Metrr works without it).');
+    } else {
+      try {
+        fs.copyFileSync(path.join(vcamDir, 'target', profile, 'metrr_vcam.dll'), path.join(engineDir, 'metrr_vcam.dll'));
+        console.log('Virtual camera ready: engine/metrr_vcam.dll');
+      } catch (err) {
+        // In use by Windows' camera service while an app has the camera open.
+        console.error(`\nCouldn't copy the virtual camera DLL (${err.code === 'EBUSY' || err.code === 'EPERM' ? 'an app is using the camera; close it and build again' : err.message}).`);
+      }
+    }
+  }
 }
 
 main().catch((err) => {

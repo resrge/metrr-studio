@@ -27,12 +27,14 @@ mod engine;
 mod filters;
 mod media;
 mod motion;
+mod remux;
 mod output;
 mod platform;
 pub mod preview;
 mod scene;
 mod sources;
 mod text;
+mod virtualcam;
 
 /// A display (monitor) that can be captured.
 #[napi(object)]
@@ -113,6 +115,8 @@ pub struct AudioLevels {
 pub struct EncoderInfo {
     pub id: String,
     pub name: String,
+    /// "h264", "hevc" or "av1"
+    pub codec: String,
     pub available: bool,
 }
 
@@ -140,6 +144,34 @@ pub struct OutputOptions {
     pub source: Option<String>,
     /// Use the vertical canvas (Shorts / TikTok) instead of the main one.
     pub vertical: Option<bool>,
+    /// Recordings: "h264" (default), "hevc" or "av1". Streams are always H.264.
+    pub codec: Option<String>,
+    /// Recordings: start a new file every this many minutes (0 / unset = one file).
+    pub segment_minutes: Option<u32>,
+    /// Replay buffer (id "replay" or "replay-…"): how many seconds to keep (default 30).
+    pub replay_seconds: Option<u32>,
+    /// Streams, Enhanced Broadcasting: the video tracks to send, track 0 first.
+    pub renditions: Option<Vec<RenditionOptions>>,
+    /// A source on its own (`source` set): only record it while it's on the program.
+    pub only_live: Option<bool>,
+}
+
+/// One video track of an Enhanced Broadcasting stream (from Twitch's GetClientConfiguration).
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct RenditionOptions {
+    /// 0 = main canvas, 1 = vertical canvas.
+    pub canvas: u32,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub keyint_sec: Option<u32>,
+    pub b_frames: Option<u32>,
+    /// "nvenc", "amf", "qsv", "x264" (default: the output's encoder).
+    pub encoder: Option<String>,
+    pub preset: Option<String>,
+    pub profile: Option<String>,
 }
 
 #[napi(object)]
@@ -165,6 +197,8 @@ pub struct OutputStatus {
     pub error: Option<String>,
     /// The render tick of its first frame: separate recordings line up by it.
     pub start_tick: Option<f64>,
+    /// A recording in parts: every file written so far.
+    pub parts: Vec<String>,
 }
 
 /// A downscaled RGBA preview of the canvas.
@@ -178,6 +212,19 @@ pub struct PreviewFrame {
     pub studio: bool,
     /// The vertical canvas's program picture.
     pub vertical: bool,
+    /// Multiview (0.20): every scene in one grid picture, `cols` across, each cell
+    /// `cell_width` x `cell_height`, in the order of `scenes` (scene ids).
+    pub multiview: bool,
+    pub cols: u32,
+    pub cell_width: u32,
+    pub cell_height: u32,
+    pub scenes: Vec<String>,
+}
+
+impl PreviewFrame {
+    pub(crate) fn plain(width: u32, height: u32, data: Vec<u8>, studio: bool, vertical: bool) -> Self {
+        Self { width, height, data: data.into(), studio, vertical, multiview: false, cols: 0, cell_width: 0, cell_height: 0, scenes: Vec::new() }
+    }
 }
 
 #[napi(object)]
@@ -468,6 +515,19 @@ pub fn list_audio_devices() -> AudioDevices {
 
 // --- Scenes and audio ----------------------------------------------------------------------------
 
+#[napi(object)]
+pub struct RemuxResult {
+    pub seconds: f64,
+    pub streams: u32,
+}
+
+/// Copy a recording into another container without re-encoding (MKV → MP4). Runs off the JS
+/// thread; the output's extension picks the container.
+#[napi(ts_return_type = "Promise<RemuxResult>")]
+pub fn remux(input: String, output: String) -> AsyncTask<EngineTask<RemuxResult>> {
+    AsyncTask::new(task(move || remux::remux(&input, &output).map(|r| RemuxResult { seconds: r.seconds, streams: r.streams })))
+}
+
 /// Check a custom shader effect's code: null when it compiles, otherwise the error.
 #[napi]
 pub fn check_shader(code: String) -> Option<String> {
@@ -528,7 +588,7 @@ pub fn list_encoders() -> AsyncTask<EngineTask<Vec<EncoderInfo>>> {
     AsyncTask::new(task(|| {
         Ok(output::list_encoders()
             .into_iter()
-            .map(|e| EncoderInfo { id: e.id.into(), name: e.name.into(), available: e.available })
+            .map(|e| EncoderInfo { id: e.id.into(), name: e.name.into(), codec: e.codec.into(), available: e.available })
             .collect())
     }))
 }
@@ -536,8 +596,13 @@ pub fn list_encoders() -> AsyncTask<EngineTask<Vec<EncoderInfo>>> {
 #[napi(ts_return_type = "Promise<void>")]
 pub fn start_output(options: OutputOptions) -> AsyncTask<EngineTask<()>> {
     AsyncTask::new(task(move || {
-        let target = match options.id.as_str() {
-            "stream" => output::Target::Stream {
+        // Streams are any output with a server URL ("stream", "stream-v", "stream-2", …);
+        // replay buffers start with "replay"; everything else is a recording.
+        let is_stream = options.id.starts_with("stream");
+        let target = match () {
+            _ if options.id.starts_with("replay") => output::Target::Replay { seconds: options.replay_seconds.unwrap_or(30).clamp(5, 600) },
+            _ if options.id == "virtualcam" => output::Target::VirtualCam,
+            _ if is_stream => output::Target::Stream {
                 url: options.url.filter(|u| !u.trim().is_empty()).ok_or("No stream server/key set")?,
             },
             _ => output::Target::File {
@@ -569,6 +634,31 @@ pub fn start_output(options: OutputOptions) -> AsyncTask<EngineTask<()>> {
                     None => None,
                 },
                 vertical: options.vertical.unwrap_or(false),
+                codec: options.codec.unwrap_or_else(|| "h264".into()),
+                segment_seconds: options.segment_minutes.unwrap_or(0).min(24 * 60) * 60,
+                only_live: options.only_live.unwrap_or(false),
+                renditions: if is_stream {
+                    options
+                        .renditions
+                        .unwrap_or_default()
+                        .into_iter()
+                        .take(8)
+                        .map(|r| output::Rendition {
+                            canvas: u8::from(r.canvas == 1),
+                            width: r.width.clamp(64, 7680),
+                            height: r.height.clamp(64, 7680),
+                            fps: r.fps.clamp(1, 240),
+                            bitrate_kbps: r.bitrate_kbps.clamp(100, 200_000),
+                            keyint_sec: r.keyint_sec.unwrap_or(2).min(10),
+                            b_frames: r.b_frames.unwrap_or(2).min(4),
+                            encoder: r.encoder.unwrap_or_default(),
+                            preset: r.preset.unwrap_or_default(),
+                            profile: r.profile.unwrap_or_default(),
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
             },
         )
     }))
@@ -589,6 +679,12 @@ pub fn set_preview_active(active: bool) {
 #[napi]
 pub fn set_output_bitrate(id: String, kbps: u32) -> Result<()> {
     engine::set_bitrate(id, kbps.clamp(300, 200_000)).map_err(err)
+}
+
+/// Write the replay buffer (output `id`, e.g. "replay") to an MP4 at `path`; resolves with the path.
+#[napi(ts_return_type = "Promise<string>")]
+pub fn save_replay(id: String, path: String) -> AsyncTask<EngineTask<String>> {
+    AsyncTask::new(task(move || engine::save_replay(id, path)))
 }
 
 #[napi(ts_return_type = "Promise<string>")]
@@ -629,6 +725,7 @@ pub fn get_status() -> EngineStatus {
                 reconnects: o.stats.reconnects,
                 error: o.stats.error,
                 start_tick: o.start_tick.map(|t| t as f64),
+                parts: o.stats.parts,
             })
             .collect(),
         sources: s

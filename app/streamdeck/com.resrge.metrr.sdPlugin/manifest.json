@@ -193,6 +193,24 @@
       "Controllers": [
         "Keypad"
       ]
+    },
+    {
+      "UUID": "com.resrge.metrr.replay",
+      "Name": "Save Replay",
+      "Tooltip": "Save the last seconds from the replay buffer (start it with the Replay button in Metrr)",
+      "Icon": "images/action-replay",
+      "States": [
+        {
+          "Image": "images/replay",
+          "TitleAlignment": "bottom",
+          "FontSize": "10"
+        }
+      ],
+      "DisableAutomaticStates": true,
+      "SupportedInMultiActions": true,
+      "Controllers": [
+        "Keypad"
+      ]
     }
   ]
 }

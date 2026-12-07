@@ -1,6 +1,6 @@
 [package]
 name = "engine"
-version = "0.15.2"
+version = "0.20.1"
 edition = "2021"
 description = "Metrr Studio native capture / compositing / effects / encoding engine"
 license = "GPL-2.0-or-later"
@@ -26,11 +26,21 @@ nnnoiseless = { version = "0.5", default-features = false }
 [target.'cfg(windows)'.dependencies]
 windows-capture = "2.0.1"
 windows-core = "0.62"
-windows = { version = "0.62", features = ["Win32_System_WinRT", "Win32_System_Com", "Win32_Media_MediaFoundation", "Win32_Foundation", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_Security", "Win32_Devices_FunctionDiscovery", "Win32_UI_Shell_PropertiesSystem", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
+windows = { version = "0.62", features = ["Win32_System_WinRT", "Win32_System_Com", "Win32_Media_MediaFoundation", "Win32_Foundation", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_Security", "Win32_Devices_FunctionDiscovery", "Win32_UI_Shell_PropertiesSystem", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_Devices_Properties"] }
 
 [build-dependencies]
 napi-build = "2"
 
 [profile.release]
-lto = true
-codegen-units = 1
+# Thin LTO: nearly all of full LTO's speed-up, but the link uses every CPU core instead of one,
+# so release builds take minutes, not half an hour.
+lto = "thin"
+
+# For running the tests (build-installer.ps1, `cargo test --profile fasttest`): still optimised,
+# so the GPU / audio tests run at real speed, but no LTO and parallel code generation, so the
+# test build doesn't redo the slow release link.
+[profile.fasttest]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

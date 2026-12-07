@@ -6,3 +6,4 @@ third_party/
 out/
 dist/
 installer/Output/
+vcam/target/

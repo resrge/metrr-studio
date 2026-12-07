@@ -71,6 +71,8 @@ Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon; AppUserModelID: "{#AppUserModel}"
 
 [Run]
+; The virtual camera (Windows 11): register its DLL so Windows' camera service can load it
+Filename: "{sys}\regsvr32.exe"; Parameters: "/s ""{app}\resources\app.asar.unpacked\engine\metrr_vcam.dll"""; Flags: runhidden; Check: VcamPresent; StatusMsg: "Setting up the virtual camera..."
 ; Normal install: optional "Launch Metrr Studio" checkbox on the last page
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 ; In-app update (silent install with /RELAUNCH): reopen Metrr Studio when done
@@ -78,6 +80,7 @@ Filename: "{app}\{#AppExe}"; Flags: nowait runasoriginaluser; Check: ShouldRelau
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/IM {#AppExe} /F"; Flags: runhidden; RunOnceId: "StopMetrrStudio"
+Filename: "{sys}\regsvr32.exe"; Parameters: "/u /s ""{app}\resources\app.asar.unpacked\engine\metrr_vcam.dll"""; Flags: runhidden; RunOnceId: "UnregisterVcam"
 
 [UninstallDelete]
 ; Settings, scenes and the stream key live in %APPDATA%\Metrr Studio and recordings in your
@@ -85,19 +88,43 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/IM {#AppExe} /F"; Flags: runhidden
 Type: filesandordirs; Name: "{app}"
 
 [Code]
+// The virtual camera DLL is in this build (it's skipped if it didn't compile).
+function VcamPresent: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{app}\resources\app.asar.unpacked\engine\metrr_vcam.dll'));
+end;
+
 function ShouldRelaunch: Boolean;
 begin
   Result := WizardSilent and (Pos('/RELAUNCH', Uppercase(GetCmdTail)) > 0);
 end;
 
-// Make sure Metrr Studio is closed so its files (and the engine DLLs) can be replaced.
-// The in-app updater only starts the installer after Metrr has quit cleanly, so this only
-// matters when someone runs the installer by hand with Metrr open.
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+// True while MetrrStudio.exe is running (tasklist | find, exit code 0 = found).
+function MetrrRunning: Boolean;
 var
   ResultCode: Integer;
 begin
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM {#AppExe} /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(800);
+  Result := Exec(ExpandConstant('{cmd}'), '/C tasklist /FI "IMAGENAME eq {#AppExe}" /NH | find /I "{#AppExe}" >nul', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+end;
+
+// Make sure Metrr Studio is closed so its files (and the engine DLLs) can be replaced.
+// The in-app updater starts this installer and then quits properly (saving scenes, finishing
+// recordings, releasing cameras), so give that up to 30 seconds before closing it by force.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode, Waited: Integer;
+begin
+  Waited := 0;
+  while MetrrRunning and (Waited < 30000) do
+  begin
+    Sleep(500);
+    Waited := Waited + 500;
+  end;
+  if MetrrRunning then
+  begin
+    Log('Metrr Studio still running after 30 s: closing it.');
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM {#AppExe} /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(800);
+  end;
   Result := '';
 end;

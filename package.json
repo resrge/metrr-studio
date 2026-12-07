@@ -1,8 +1,8 @@
 {
   "name": "metrr-studio",
   "productName": "Metrr Studio",
-  "version": "0.15.2",
-  "buildStamp": "20261129",
+  "version": "0.20.1",
+  "buildStamp": "20261206",
   "description": "Streaming and recording studio with its own native engine.",
   "private": true,
   "main": "app/main.js",
@@ -21,7 +21,7 @@
     "build:engine:debug": "node scripts/build-engine.js --debug",
     "start": "electron .",
     "dev": "node scripts/build-engine.js && electron .",
-    "test": "node test/version.test.js && node test/vault.test.js && node test/obs-import.test.js && node test/widgets.test.js && node test/chat.test.js && node test/remote.test.js && node test/effects.test.js && node test/stream-info.test.js && node test/kick-helper.test.js && node test/hotkeys.test.js",
+    "test": "node test/version.test.js && node test/vault.test.js && node test/obs-import.test.js && node test/widgets.test.js && node test/chat.test.js && node test/remote.test.js && node test/effects.test.js && node test/stream-info.test.js && node test/kick-helper.test.js && node test/hotkeys.test.js && node test/editable-vertical.test.js && node test/community.test.js && node test/setup-recommend.test.js && node test/kick-chat.test.js && node test/enhanced-broadcasting.test.js && node test/editable-live.test.js",
     "pack": "node scripts/build-engine.js && electron-builder --win --x64 --dir && node scripts/set-exe-info.js"
   },
   "devDependencies": {

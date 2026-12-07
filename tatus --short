@@ -1,0 +1,116 @@
+warning: in the working copy of '.gitignore', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'README.md', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/app-audio-helper.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/app-audio-host.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/browser-sources.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/bug-report.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/editable-recording.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/importers/obs.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/main.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/preload.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/remote-server.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/renderer/extras.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/renderer/index.html', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/renderer/info.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/renderer/renderer.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/renderer/styles.css', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/shared/effects-catalog.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/shared/obs-placement.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/shared/widget-format.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/stream-info.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/streamdeck/com.resrge.metrr.sdPlugin/manifest.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/streamdeck/com.resrge.metrr.sdPlugin/pi.css', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/streamdeck/com.resrge.metrr.sdPlugin/pi.html', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/streamdeck/com.resrge.metrr.sdPlugin/pi.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/streamdeck/com.resrge.metrr.sdPlugin/plugin.html', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/streamdeck/com.resrge.metrr.sdPlugin/plugin.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/twitch-chat.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/updater.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/vault.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/version.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/widgets/giveaway.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/widgets/widget.html', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/widgets/widget.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/zip-folder.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'build-installer.ps1', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'docs/editable-recording.md', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'docs/effects.md', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'docs/remote-api.md', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/.cargo/config.toml', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/Cargo.lock', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/Cargo.toml', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/build.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/src/audio.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/src/browser.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/src/compositor.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/src/effects.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/src/effects_wgsl.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/src/engine.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/src/filters.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/src/lib.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/src/media.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/src/motion.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/src/output.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/src/platform/mod.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/src/platform/unsupported.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/src/platform/windows.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/src/platform/windows_app_audio.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/src/platform/windows_camera.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/src/platform/windows_endpoints.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/src/preview.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/src/scene.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/src/sources.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'engine/src/text.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'installer/MetrrStudio.iss', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'package-lock.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'package.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'scripts/build-engine.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'scripts/set-exe-info.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'scripts/setup-ffmpeg.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'server/metrr-auth/.gitignore', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'server/metrr-auth/.htaccess', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'server/metrr-auth/README.md', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'server/metrr-auth/common.php', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'server/metrr-auth/config.example.php', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'server/metrr-auth/kick-callback.php', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'server/metrr-auth/kick.php', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'server/updates/.htaccess', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'server/updates/README.md', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'test/chat.test.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'test/effects.test.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'test/hotkeys.test.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'test/kick-helper.test.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'test/obs-import.test.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'test/remote.test.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'test/stream-info.test.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'test/vault.test.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'test/version.test.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'test/widgets.test.js', LF will be replaced by CRLF the next time Git touches it
+ .gitignore                                         |    1 [32m+[m
+ README.md                                          |  481 [32m++[m[31m--------[m
+ app/browser-sources.js                             |   17 [32m+[m
+ app/editable-recording.js                          |  137 [32m++[m[31m-[m
+ app/main.js                                        |  711 [32m+++++++++++++[m[31m-[m
+ app/preload.js                                     |   52 [32m+[m
+ app/renderer/extras.js                             |   51 [32m+[m[31m-[m
+ app/renderer/index.html                            |  116 [32m++[m[31m-[m
+ app/renderer/renderer.js                           |  206 [32m+++[m[31m-[m
+ app/renderer/styles.css                            |  215 [32m++++[m[31m-[m
+ app/stream-info.js                                 |   14 [32m+[m[31m-[m
+ .../com.resrge.metrr.sdPlugin/manifest.json        |   18 [32m+[m
+ app/streamdeck/com.resrge.metrr.sdPlugin/plugin.js |    6 [32m+[m[31m-[m
+ app/updater.js                                     |   57 [32m+[m[31m-[m
+ build-installer.ps1                                |    2 [32m+[m[31m-[m
+ docs/remote-api.md                                 |    1 [32m+[m
+ engine/Cargo.lock                                  |   10 [32m+[m[31m-[m
+ engine/Cargo.toml                                  |   18 [32m+[m[31m-[m
+ engine/src/compositor.rs                           |  175 [32m++++[m
+ engine/src/engine.rs                               |  148 [32m++[m[31m-[m
+ engine/src/lib.rs                                  |  103 [32m+[m[31m-[m
+ engine/src/output.rs                               | 1011 [32m++++++++++++++++++[m[31m--[m
+ engine/src/scene.rs                                |   22 [32m+[m
+ installer/MetrrStudio.iss                          |   37 [32m+[m[31m-[m
+ package-lock.json                                  |    4 [32m+[m[31m-[m
+ package.json                                       |    6 [32m+[m[31m-[m
+ scripts/build-engine.js                            |   18 [32m+[m
+ 27 files changed, 2992 insertions(+), 645 deletions(-)

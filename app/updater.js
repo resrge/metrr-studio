@@ -182,20 +182,51 @@ class Updater extends EventEmitter {
     return hash.digest('hex');
   }
 
-  // Runs the installer silently (Windows asks for admin), then the app quits.
-  // The installer relaunches Metrr Studio when it finishes (/RELAUNCH, see installer/MetrrStudio.iss).
-  // If the admin prompt is cancelled, Metrr Studio is simply started again.
-  installAndRestart() {
+  /**
+   * Start the installer, then the app quits. The installer waits for Metrr to finish closing,
+   * installs quietly (Windows asks for admin once), and reopens Metrr (/RELAUNCH, see
+   * installer/MetrrStudio.iss). It writes install.log next to the download, and a marker in
+   * Metrr's data folder lets the next start say whether the update went in.
+   * Resolves true once the installer process is running.
+   */
+  async installAndRestart(markerFile) {
     if (this.state.status !== 'ready' || !this.state.file) return false;
-    const q = s => `'${String(s).replace(/'/g, "''")}'`;
-    const script =
-      `try { Start-Process -FilePath ${q(this.state.file)} ` +
-      `-ArgumentList '/SILENT','/SUPPRESSMSGBOXES','/NORESTART','/RELAUNCH' -ErrorAction Stop } ` +
-      `catch { Start-Process -FilePath ${q(process.execPath)} }`;
-    spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', script], {
-      detached: true, stdio: 'ignore', windowsHide: true,
-    }).unref();
-    return true;
+    const file = this.state.file;
+    const log = path.join(path.dirname(file), 'install.log');
+    const args = ['/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/RELAUNCH', `/LOG=${log}`];
+    try {
+      await fsp.rm(log, { force: true });
+      if (markerFile) {
+        await fsp.writeFile(markerFile, JSON.stringify({ from: this.current.version, to: this.state.update?.version || '', toBuild: this.state.update?.build || '', log, at: Date.now() }));
+      }
+    } catch { /* the marker is only for the message after the update */ }
+
+    // Inno Setup asks for admin itself, so the installer can be started directly.
+    const direct = () => new Promise((resolve) => {
+      let child;
+      try {
+        child = spawn(file, args, { detached: true, stdio: 'ignore', windowsHide: false });
+      } catch {
+        resolve(false);
+        return;
+      }
+      child.once('spawn', () => { child.unref(); resolve(true); });
+      child.once('error', () => resolve(false));
+    });
+    // Fallback: ask Windows to start it elevated (shows the admin prompt straight away).
+    const elevated = () => new Promise((resolve) => {
+      const q = (v) => `'${String(v).replace(/'/g, "''")}'`;
+      const script = `Start-Process -FilePath ${q(file)} -Verb RunAs -ArgumentList ${args.map(q).join(',')}`;
+      const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { detached: true, stdio: 'ignore', windowsHide: true });
+      child.once('spawn', () => { child.unref(); resolve(true); });
+      child.once('error', () => resolve(false));
+    });
+
+    if (await direct()) return true;
+    if (await elevated()) return true;
+    if (markerFile) await fsp.rm(markerFile, { force: true }).catch(() => {});
+    this.setState({ status: 'error', reason: 'install', error: 'Couldn’t start the installer. You can run it yourself: ' + file });
+    return false;
   }
 }
 

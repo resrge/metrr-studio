@@ -13,6 +13,9 @@ use napi::threadsafe_function::ThreadsafeFunctionCallMode;
 
 use crate::audio::{AudioConfig, FeedDesc, Levels, Mixer};
 use crate::motion::Visibility;
+
+/// Multiview shows at most this many scenes.
+const MULTIVIEW_MAX: usize = 24;
 use crate::compositor::{IsoJob, Compositor, Direction, DrawItem, FrameRequest, TransitionDraw, TransitionKind};
 use crate::output::{Nv12Frame, Output, OutputConfig, OutputStats, Target};
 use crate::platform;
@@ -63,6 +66,14 @@ pub struct OutputRequest {
     pub source: Option<SourceDesc>,
     /// Stream / record the vertical canvas.
     pub vertical: bool,
+    /// Recordings: "h264", "hevc" or "av1".
+    pub codec: String,
+    /// Recordings: a new file every this many seconds (0 = one file).
+    pub segment_seconds: u32,
+    /// Enhanced Broadcasting: the video tracks (from the main and/or vertical canvas). Empty: one.
+    pub renditions: Vec<crate::output::Rendition>,
+    /// A source on its own: only record while it's on the program (its scene is live).
+    pub only_live: bool,
 }
 
 /// Smallest "biggest size" a source is recorded at on its own (it keeps its shape; a bigger
@@ -93,6 +104,7 @@ enum Command {
     SetCollection(CollectionDesc),
     StartOutput { id: String, request: OutputRequest, reply: Reply<()> },
     StopOutput { id: String, reply: Reply<Option<String>> },
+    SaveReplay { id: String, path: String, reply: Reply<String> },
     SetBitrate { id: String, kbps: u32 },
     Screenshot { path: String, reply: Reply<String> },
     /// The window is minimized / hidden: skip the preview (render, readback and copy) until shown.
@@ -224,6 +236,11 @@ pub fn screenshot(path: String) -> Result<String, String> {
     send(|reply| Command::Screenshot { path, reply })
 }
 
+/// Write the replay buffer `id` to `path` (an MP4).
+pub fn save_replay(id: String, path: String) -> Result<String, String> {
+    send(|reply| Command::SaveReplay { id, path, reply })
+}
+
 pub fn stop() -> Result<Option<String>, String> {
     let Some(mut handle) = lock(engine()).take() else {
         return Ok(None);
@@ -258,6 +275,12 @@ struct Running {
     start_tick: Option<u64>,
     /// Fed from the vertical canvas.
     vertical: bool,
+    /// Enhanced Broadcasting with Dual Format: fed from both canvases.
+    dual: bool,
+    /// A source on its own that's only recorded while it's on the program.
+    only_live: bool,
+    /// A live stream (main or a multistream destination).
+    is_stream: bool,
 }
 
 /// A scene switch in progress.
@@ -325,6 +348,7 @@ fn draw_list<'a>(
         .filter_map(|it| {
             let anim = vis.state(&scene.id, it, now)?;
             let transform = match layout {
+                None if it.main_hidden => return None,
                 None => it.transform,
                 Some(main) => match &it.vertical {
                     Some(v) if !v.visible => return None,
@@ -429,7 +453,7 @@ fn draw_keys(scene: Option<&SceneDesc>, sources: &HashMap<String, Source>, vis: 
         .items
         .iter()
         .filter(|it| vis.state(&scene.id, it, now).is_some())
-        .filter(|it| !vertical || it.vertical.is_none_or(|v| v.visible))
+        .filter(|it| if vertical { it.vertical.is_none_or(|v| v.visible) } else { !it.main_hidden })
         .map(|it| it.source.key())
         .filter(|k| sources.get(k).is_some_and(|s| s.texture.is_some()))
         .collect()
@@ -447,7 +471,7 @@ fn iso_size(sources: &HashMap<String, Source>, desc: &SourceDesc, canvas_width: 
 }
 
 /// Start an output: the canvas (stream / recording), or one source on its own (`iso`).
-fn open_output(id: &str, request: OutputRequest, path: Option<String>, iso: Option<(String, u32, u32)>, canvas: (u32, u32, u32), mixer: &Mixer) -> Running {
+fn open_output(id: &str, request: OutputRequest, path: Option<String>, iso: Option<(String, u32, u32)>, canvas: (u32, u32, u32), vertical_size: (u32, u32), mixer: &Mixer) -> Running {
     let (canvas_width, canvas_height, fps) = canvas;
     let vertical = request.vertical && iso.is_none();
     let (width, height) = iso.as_ref().map_or((canvas_width, canvas_height), |(_, w, h)| (*w, *h));
@@ -457,10 +481,27 @@ fn open_output(id: &str, request: OutputRequest, path: Option<String>, iso: Opti
         height,
         fps,
         encoder: request.encoder,
-        bitrate_kbps: request.bitrate_kbps,
+        // A source on its own (editable recording) is raw material for editing: its bitrate follows
+        // its size (a 720p webcam needs far less than the 1440p program), at least 4 Mbps.
+        bitrate_kbps: if iso.is_some() {
+            let share = f64::from(width * height) / f64::from((canvas_width * canvas_height).max(1));
+            ((f64::from(request.bitrate_kbps) * share).round() as u32).clamp(4000, request.bitrate_kbps.max(4000))
+        } else {
+            request.bitrate_kbps
+        },
         audio_bitrate_kbps: request.audio_bitrate_kbps,
         tracks: if iso.is_some() { Vec::new() } else { request.tracks },
         stems: if iso.is_some() { Vec::new() } else { request.stems },
+        codec: request.codec,
+        segment_seconds: request.segment_seconds,
+        renditions: if iso.is_some() || vertical { Vec::new() } else { request.renditions.clone() },
+        vertical_size,
+        keyint_sec: 0,
+        // Sources on their own: NVENC's fast preset and no B-frames. Several of them run next to
+        // the stream and the recording on one GPU encoder, and the program is what viewers see.
+        b_frames: iso.as_ref().map(|_| 0),
+        preset: if iso.is_some() { "p2".into() } else { String::new() },
+        profile: String::new(),
     };
     let (audio_tx, audio_rx) = mpsc::channel();
     let stems_rx = if config.stems.is_empty() {
@@ -471,7 +512,10 @@ fn open_output(id: &str, request: OutputRequest, path: Option<String>, iso: Opti
         mixer.add_sink_with_stems(id, audio_tx, stem_tx);
         Some(stem_rx)
     };
-    Running { output: Output::start(config, audio_rx, stems_rx), path, iso, start_tick: None, vertical }
+    let dual = config.renditions.iter().any(|r| r.canvas == 1);
+    let only_live = request.only_live && iso.is_some();
+    let is_stream = config.is_stream();
+    Running { output: Output::start(config, audio_rx, stems_rx), path, iso, start_tick: None, vertical, dual, only_live, is_stream }
 }
 
 /// Stop an output off the render thread (finishing a file can take a moment).
@@ -519,6 +563,7 @@ fn render_thread(
 
     let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
     let preview_every = (f64::from(fps) / PREVIEW_FPS).round().max(1.0) as u64;
+    let mut multiview_ids: Vec<String> = Vec::new(); // the scenes in the multiview picture being read back
     let mut preview_active = true;
 
     let mut collection = CollectionDesc::default();
@@ -569,7 +614,7 @@ fn render_thread(
                             }
                             Some(path.clone())
                         }
-                        Target::Stream { .. } => None,
+                        Target::Stream { .. } | Target::Replay { .. } | Target::VirtualCam => None,
                     };
                     // A source on its own that isn't running yet (its scene isn't up, or it turns off
                     // when hidden): it starts recording the moment the source starts.
@@ -582,6 +627,17 @@ fn render_thread(
                     }
                     let iso = request.source.as_ref().and_then(|d| iso_size(&sources, d, canvas_width, canvas_height));
                     ended.retain(|o| o.id != id);
+                    // Dual Format needs the vertical canvas drawn too.
+                    let dual = iso.is_none() && !request.vertical && request.renditions.iter().any(|r| r.canvas == 1);
+                    let vsize = if dual {
+                        let v = vertical.get_or_insert_with(|| {
+                            let size = collection.vertical.size();
+                            compositor.sibling(size.0, size.1, vertical_preview_width(config.preview_width, (canvas_width, canvas_height), size))
+                        });
+                        (v.canvas_width, v.canvas_height)
+                    } else {
+                        (0, 0)
+                    };
                     let size = if request.vertical && iso.is_none() {
                         let v = vertical.get_or_insert_with(|| {
                             let size = collection.vertical.size();
@@ -591,7 +647,7 @@ fn render_thread(
                     } else {
                         (canvas_width, canvas_height)
                     };
-                    let running = open_output(&id, request, path, iso, (size.0, size.1, fps), &mixer);
+                    let running = open_output(&id, request, path, iso, (size.0, size.1, fps), vsize, &mixer);
                     outputs.insert(id, running);
                     let _ = reply.send(Ok(()));
                 }
@@ -609,6 +665,13 @@ fn render_thread(
                     }
                 }
                 Command::Screenshot { path, reply } => screenshots.push((path, reply)),
+                Command::SaveReplay { id, path, reply } => match outputs.get(&id) {
+                    // The output thread writes the file and answers; the render loop carries on.
+                    Some(r) => r.output.save_replay(path, reply),
+                    None => {
+                        let _ = reply.send(Err("The replay buffer isn't running".into()));
+                    }
+                },
                 Command::SetPreviewActive(on) => preview_active = on,
                 Command::Shutdown { reply } => {
                     // Finish every output properly (an unfinished MP4 won't play).
@@ -685,6 +748,13 @@ fn render_thread(
             let key = desc.key();
             [to_scene, from_scene, studio_scene, overlay_scene].iter().flatten().any(|s| s.items.iter().any(|it| it.visible && it.source.key() == key))
         };
+        // On the program (what goes out): the live scene, both scenes during a transition, and a
+        // scene played as a transition. Not Studio Mode's preview.
+        let on_program: std::collections::HashSet<String> = [to_scene, from_scene, overlay_scene]
+            .iter()
+            .flatten()
+            .flat_map(|s| s.items.iter().filter(|it| it.visible).map(|it| it.source.key()))
+            .collect();
         let kept: Vec<SourceDesc> = collection.keep_cameras.iter().filter(|k| !k.device.is_empty()).map(KeepCamera::desc).collect();
         let kept_device = |dev: &str| collection.keep_cameras.iter().any(|k| k.device == dev);
         let mut wanted: HashMap<String, &SourceDesc> = HashMap::new();
@@ -793,12 +863,12 @@ fn render_thread(
         drop(draw);
 
         // --- Vertical canvas (Shorts / TikTok): same scenes, upright layout ------------------------
-        let wants_vertical = collection.vertical.enabled || outputs.values().any(|r| r.vertical);
+        let wants_vertical = collection.vertical.enabled || outputs.values().any(|r| r.vertical || r.dual);
         if !wants_vertical {
             vertical = None;
         } else {
             // A running vertical output keeps its size until it stops.
-            let busy = outputs.values().any(|r| r.vertical);
+            let busy = outputs.values().any(|r| r.vertical || r.dual);
             let size = collection.vertical.size();
             let rebuild = match &vertical {
                 None => true,
@@ -814,30 +884,53 @@ fn render_thread(
             let (vdraw, vtrans) = scene_frame(scenes, transition.as_ref(), &sources, &visibility, next, vcanvas, Some(canvas));
             let vrequest = FrameRequest {
                 preview: collection.vertical.enabled && request.preview,
-                nv12: outputs.values().any(|r| r.vertical),
+                nv12: outputs.values().any(|r| r.vertical || r.dual),
                 canvas_rgba: false,
             };
             let vout = vc.render(&vdraw, vtrans.as_ref(), None, vrequest);
             if let Some((width, height, data)) = vout.preview {
-                let frame = PreviewFrame { width, height, data: data.into(), studio: false, vertical: true };
+                let frame = PreviewFrame::plain(width, height, data, false, true);
                 let _ = on_preview.call(frame, ThreadsafeFunctionCallMode::NonBlocking);
             }
             vertical_planes = vout.nv12;
         }
 
+        // --- Multiview: every scene small, a few times a second -------------------------------------
+        let mv = &collection.multiview;
+        if mv.enabled && preview_active && !collection.scenes.is_empty() {
+            let every = (f64::from(fps) / f64::from(mv.fps.clamp(1, 30))).round().max(1.0) as u64;
+            if tick.is_multiple_of(every) {
+                let shown: Vec<&crate::scene::SceneDesc> = collection.scenes.iter().take(MULTIVIEW_MAX).collect();
+                let lists: Vec<Vec<DrawItem<'_>>> = shown.iter().map(|s| draw_list(Some(s), &sources, &visibility, next, canvas, None)).collect();
+                let ids: Vec<String> = shown.iter().map(|s| s.id.clone()).collect();
+                let got = compositor.multiview(&lists, mv.cell_width);
+                drop(lists);
+                let prev_ids = std::mem::replace(&mut multiview_ids, ids);
+                if let Some(f) = got {
+                    if f.count as usize == prev_ids.len() {
+                        let frame = PreviewFrame { width: f.width, height: f.height, data: f.data.into(), studio: false, vertical: false, multiview: true, cols: f.cols, cell_width: f.cell_width, cell_height: f.cell_height, scenes: prev_ids };
+                        let _ = on_preview.call(frame, ThreadsafeFunctionCallMode::NonBlocking);
+                    }
+                }
+            }
+        } else if !multiview_ids.is_empty() {
+            multiview_ids.clear();
+            compositor.drop_multiview();
+        }
+
         if let Some((width, height, data)) = out.studio {
-            let frame = PreviewFrame { width, height, data: data.into(), studio: true, vertical: false };
+            let frame = PreviewFrame::plain(width, height, data, true, false);
             let _ = on_preview.call(frame, ThreadsafeFunctionCallMode::NonBlocking);
         }
         if let Some((width, height, data)) = out.preview {
-            let frame = PreviewFrame { width, height, data: data.into(), studio: false, vertical: false };
+            let frame = PreviewFrame::plain(width, height, data, false, false);
             let _ = on_preview.call(frame, ThreadsafeFunctionCallMode::NonBlocking);
         }
 
         // Readback is pipelined: the planes that come back are the previous tick's frame.
         if let Some((y, uv)) = out.nv12 {
             let index = tick.saturating_sub(1);
-            let frame = Arc::new(Nv12Frame { index, y, uv });
+            let frame = Arc::new(Nv12Frame { index, canvas: 0, y, uv });
             for r in outputs.values_mut().filter(|r| r.iso.is_none() && !r.vertical) {
                 r.start_tick.get_or_insert(index);
                 r.output.push_video(frame.clone());
@@ -845,9 +938,13 @@ fn render_thread(
         }
         if let Some((y, uv)) = vertical_planes {
             let index = tick.saturating_sub(1);
-            let frame = Arc::new(Nv12Frame { index, y, uv });
-            for r in outputs.values_mut().filter(|r| r.vertical) {
-                r.start_tick.get_or_insert(index);
+            // canvas 1: a Dual Format stream tells it apart from the main picture; an output of the
+            // vertical canvas alone takes every frame it gets.
+            let frame = Arc::new(Nv12Frame { index, canvas: 1, y, uv });
+            for r in outputs.values_mut().filter(|r| r.vertical || r.dual) {
+                if r.vertical {
+                    r.start_tick.get_or_insert(index);
+                }
                 r.output.push_video(frame.clone());
             }
         }
@@ -858,7 +955,7 @@ fn render_thread(
                 let size = waiting_isos[i].1.source.as_ref().and_then(|d| iso_size(&sources, d, canvas_width, canvas_height));
                 if size.is_some() {
                     let (id, request, path) = waiting_isos.remove(i);
-                    let running = open_output(&id, request, path, size, (canvas_width, canvas_height, fps), &mixer);
+                    let running = open_output(&id, request, path, size, (canvas_width, canvas_height, fps), (0, 0), &mixer);
                     outputs.insert(id, running);
                 } else {
                     i += 1;
@@ -870,8 +967,16 @@ fn render_thread(
         {
             let mut ids: Vec<&String> = Vec::new();
             let mut jobs: Vec<IsoJob<'_>> = Vec::new();
+            // "Only while on stream" applies while you're live: recording alone, the encoder has
+            // room for every source the whole time.
+            let live_now = outputs.values().any(|r| r.is_stream);
             for (id, r) in outputs.iter() {
                 let Some((key, w, h)) = &r.iso else { continue };
+                // Off the program: nothing recorded, the encoder rests, and the file's timestamps
+                // keep the gap (an editor lines it up by them).
+                if r.only_live && live_now && !on_program.contains(key) {
+                    continue;
+                }
                 let Some(texture) = sources.get(key).and_then(|s| s.texture.as_ref()) else { continue };
                 ids.push(id);
                 jobs.push(IsoJob { id: id.as_str(), texture, width: *w, height: *h });
@@ -883,7 +988,7 @@ fn render_thread(
             for (id, frame) in ids.iter().zip(planes) {
                 let (Some((y, uv)), Some(r)) = (frame, outputs.get_mut(id)) else { continue };
                 r.start_tick.get_or_insert(index);
-                r.output.push_video(Arc::new(Nv12Frame { index, y, uv }));
+                r.output.push_video(Arc::new(Nv12Frame { index, canvas: 0, y, uv }));
             }
         }
 
@@ -894,7 +999,7 @@ fn render_thread(
                 mixer.remove_sink(&id);
                 let stats = r.output.stats();
                 last_error = stats.error.clone().or(last_error);
-                ended.push(OutputStatus { id, path: r.path.clone(), stats, start_tick: r.start_tick });
+                ended.push(OutputStatus { id, path: stats.path.clone().or_else(|| r.path.clone()), stats, start_tick: r.start_tick });
                 let _ = r.output.stop();
             }
         }
@@ -929,7 +1034,10 @@ fn render_thread(
             s.lagged_frames = lagged;
             s.outputs = outputs
                 .iter()
-                .map(|(id, r)| OutputStatus { id: id.clone(), path: r.path.clone(), stats: r.output.stats(), start_tick: r.start_tick })
+                .map(|(id, r)| {
+                    let stats = r.output.stats();
+                    OutputStatus { id: id.clone(), path: stats.path.clone().or_else(|| r.path.clone()), stats, start_tick: r.start_tick }
+                })
                 .chain(ended.iter().cloned())
                 .collect();
             s.sources = collection

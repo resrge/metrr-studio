@@ -24,6 +24,25 @@ pub struct CollectionDesc {
     /// A second, upright canvas for Shorts / TikTok / Reels, made from the same scenes.
     #[serde(default)]
     pub vertical: VerticalCanvas,
+    /// Multiview: every scene drawn small (for the Multiview view and projector).
+    #[serde(default)]
+    pub multiview: MultiviewDesc,
+}
+
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MultiviewDesc {
+    pub enabled: bool,
+    /// Width of each scene's picture, in pixels.
+    pub cell_width: u32,
+    /// How often the scene pictures update.
+    pub fps: u32,
+}
+
+impl Default for MultiviewDesc {
+    fn default() -> Self {
+        Self { enabled: false, cell_width: 384, fps: 10 }
+    }
 }
 
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -157,6 +176,9 @@ pub struct ItemDesc {
     /// Rounded corners, in canvas pixels.
     #[serde(default)]
     pub corner_radius: f32,
+    /// Only on the vertical canvas: left out of the main picture (and its outputs).
+    #[serde(default)]
+    pub main_hidden: bool,
 }
 
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq)]

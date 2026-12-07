@@ -57,6 +57,57 @@ contextBridge.exposeInMainWorld('studio', {
   startVerticalRecording: () => ipcRenderer.invoke('vrecord:start'),
   stopVerticalRecording: () => ipcRenderer.invoke('vrecord:stop'),
   checkShader: (code) => ipcRenderer.invoke('shader:check', code),
+  openRecordings: () => ipcRenderer.invoke('recordings:open'),
+  remuxRecordings: (files) => ipcRenderer.invoke('recordings:remux', files),
+  onRemuxProgress: (callback) => {
+    const listener = (_event, msg) => callback(msg);
+    ipcRenderer.on('recordings:remux-progress', listener);
+    return () => ipcRenderer.removeListener('recordings:remux-progress', listener);
+  },
+  appMetrics: () => ipcRenderer.invoke('app:metrics'),
+  // 0.19: profiles, setup wizard, projectors
+  profileSwitch: (id) => ipcRenderer.invoke('profile:switch', id),
+  profileCreate: (name) => ipcRenderer.invoke('profile:create', name),
+  profileRename: (id, name) => ipcRenderer.invoke('profile:rename', id, name),
+  profileDelete: (id) => ipcRenderer.invoke('profile:delete', id),
+  bandwidthTest: (key) => ipcRenderer.invoke('wizard:bandwidth', key),
+  projectorDisplays: () => ipcRenderer.invoke('projector:displays'),
+  openProjector: (kind, displayId) => ipcRenderer.invoke('projector:open', kind, displayId),
+  // 0.18: replay buffer and extra stream destinations
+  replayStart: () => ipcRenderer.invoke('replay:start'),
+  virtualCamStart: () => ipcRenderer.invoke('virtualcam:start'),
+  virtualCamStop: () => ipcRenderer.invoke('virtualcam:stop'),
+  virtualCamInstall: () => ipcRenderer.invoke('virtualcam:install'),
+  replayStop: () => ipcRenderer.invoke('replay:stop'),
+  replaySave: () => ipcRenderer.invoke('replay:save'),
+  replayOpenCutline: (file) => ipcRenderer.invoke('replay:open-cutline', file),
+  destinationStart: (id) => ipcRenderer.invoke('destination:start', id),
+  destinationStop: (id) => ipcRenderer.invoke('destination:stop', id),
+  // Community (0.17): chat, alerts, events, goals, subathon
+  multiviewState: (st) => ipcRenderer.send('multiview:state', st),
+  onMultiviewProjectors: (callback) => ipcRenderer.on('multiview:projectors', (_e, n) => callback(n)),
+  community: {
+    snapshot: () => ipcRenderer.invoke('community:snapshot'),
+    config: (cfg) => ipcRenderer.invoke('community:config', cfg),
+    send: (text, replyTo, platform) => ipcRenderer.invoke('community:send', text, replyTo, platform),
+    deleteMessage: (id, platform) => ipcRenderer.invoke('community:delete', id, platform),
+    ban: (userId, seconds, reason, platform) => ipcRenderer.invoke('community:ban', userId, seconds, reason, platform),
+    popOut: () => ipcRenderer.invoke('chat:popout'),
+    test: (type) => ipcRenderer.invoke('community:test', type),
+    replay: (id) => ipcRenderer.invoke('community:replay', id),
+    skip: () => ipcRenderer.invoke('community:skip'),
+    subathon: (action, seconds) => ipcRenderer.invoke('community:subathon', action, seconds),
+    clearEvents: () => ipcRenderer.invoke('community:clear-events'),
+    on: (callback) => {
+      const channels = ['community:status', 'community:message', 'community:clear', 'community:emotes', 'community:look', 'community:pronoun', 'community:event', 'community:alert', 'community:counts', 'community:subathon'];
+      const listeners = channels.map((ch) => {
+        const l = (_e, data) => callback(ch, data);
+        ipcRenderer.on(ch, l);
+        return [ch, l];
+      });
+      return () => listeners.forEach(([ch, l]) => ipcRenderer.removeListener(ch, l));
+    },
+  },
   infoStatus: () => ipcRenderer.invoke('info:status'),
   infoSignIn: (platform) => ipcRenderer.invoke('info:signin', platform),
   infoCancel: () => ipcRenderer.invoke('info:cancel'),
@@ -112,6 +163,7 @@ contextBridge.exposeInMainWorld('studio', {
   updateState: () => ipcRenderer.invoke('update:state'),
   checkForUpdates: () => ipcRenderer.invoke('update:check'),
   installUpdate: () => ipcRenderer.invoke('update:install'),
+  updateResult: () => ipcRenderer.invoke('update:result'),
   onUpdateState: (callback) => {
     const listener = (_event, st) => callback(st);
     ipcRenderer.on('update:state', listener);
