@@ -19,7 +19,7 @@ use objc2_av_foundation::{
     AVAuthorizationStatus, AVCaptureConnection, AVCaptureDevice, AVCaptureDeviceDiscoverySession, AVCaptureDeviceFormat,
     AVCaptureDeviceInput, AVCaptureDevicePosition, AVCaptureDeviceTypeBuiltInWideAngleCamera,
     AVCaptureDeviceTypeContinuityCamera, AVCaptureDeviceTypeExternal, AVCaptureOutput, AVCaptureSession,
-    AVCaptureSessionPresetInputPriority, AVCaptureVideoDataOutput, AVCaptureVideoDataOutputSampleBufferDelegate,
+    AVCaptureVideoDataOutput, AVCaptureVideoDataOutputSampleBufferDelegate,
     AVMediaTypeVideo,
 };
 use objc2_core_media::{CMSampleBuffer, CMTime, CMVideoFormatDescriptionGetDimensions};
@@ -164,7 +164,20 @@ impl Drop for Session {
     }
 }
 
+/// Open the camera. AVFoundation reports some problems by throwing Objective-C exceptions, which
+/// would otherwise end Metrr: any it throws while setting up becomes an error on the source.
 fn open(id: &str, want_w: u32, want_h: u32, want_fps: u32, slot: &Arc<FrameSlot>, pace: bool) -> Result<Session, String> {
+    match objc2::exception::catch(std::panic::AssertUnwindSafe(|| open_inner(id, want_w, want_h, want_fps, slot, pace))) {
+        Ok(result) => result,
+        Err(exception) => {
+            let why = exception.map_or_else(|| "unknown reason".to_string(), |e| format!("{e:?}"));
+            eprintln!("camera: AVFoundation refused the setup: {why}");
+            Err("The camera refused Metrr's settings; try another resolution or frame rate".into())
+        }
+    }
+}
+
+fn open_inner(id: &str, want_w: u32, want_h: u32, want_fps: u32, slot: &Arc<FrameSlot>, pace: bool) -> Result<Session, String> {
     check_permission()?;
     let device = unsafe { AVCaptureDevice::deviceWithUniqueID(&NSString::from_str(id)) }
         .or_else(|| devices().into_iter().find(|d| unsafe { d.localizedName() }.to_string() == id))
@@ -196,8 +209,8 @@ fn open(id: &str, want_w: u32, want_h: u32, want_fps: u32, slot: &Arc<FrameSlot>
             return Err("The camera can't be used right now".into());
         }
         session.addOutput(&output);
-        // Our format choice, not a preset, decides the size and frame rate.
-        session.setSessionPreset(AVCaptureSessionPresetInputPriority);
+        // (No session preset: setting the device's format below makes the format decide, and
+        // AVFoundation throws if an app sets the "input priority" preset itself on macOS.)
 
         if let Some((format, duration)) = choose_format(&device, want_w, want_h, want_fps) {
             if device.lockForConfiguration().is_ok() {
