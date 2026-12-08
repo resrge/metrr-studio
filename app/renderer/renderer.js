@@ -5788,7 +5788,12 @@ function applyEngineInfo(gpu, startError) {
     els.stage.style.setProperty('--ar', String(canvasW() / canvasH()));
 
   if (!info.engine.loaded) {
-    els.banner.innerHTML = 'The native engine isn’t built yet. Run <code>npm run build:engine</code>, then restart the app.';
+    if (info.engine.packaged) {
+      // An installed Metrr whose engine won't load: say what macOS / Windows said, so it can be fixed.
+      els.banner.textContent = `Metrr Studio’s engine couldn’t start: ${info.engine.loadError || 'unknown error'}. Reinstalling may fix it; if not, send this message with Help → Report a problem.`;
+    } else {
+      els.banner.innerHTML = 'The native engine isn’t built yet. Run <code>npm run build:engine</code>, then restart the app.';
+    }
     els.banner.hidden = false;
     els.engineTag.textContent = 'Engine not loaded';
     state.collection = info.collection || defaultCollection();

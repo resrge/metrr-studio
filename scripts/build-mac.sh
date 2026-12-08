@@ -57,6 +57,11 @@ step "Building FFmpeg (first time only) and the engine"
 export MACOSX_DEPLOYMENT_TARGET=14.2
 node scripts/build-engine.js
 ls engine/engine.node engine/libavcodec.*.dylib >/dev/null 2>&1 || fail "The engine or FFmpeg's libraries are missing after the build."
+# Everything the engine loads must come with the app or with macOS (not Homebrew, not this Mac).
+for f in engine/engine.node engine/*.dylib; do
+  bad=$(otool -L "$f" | tail -n +2 | awk '{print $1}' | grep -v -e '^@rpath/' -e '^/usr/lib/' -e '^/System/Library/' -e 'libengine.dylib$' || true)
+  [ -z "$bad" ] || fail "$(basename "$f") links libraries people won't have: $bad"
+done
 
 if [ "$SKIP_TESTS" = 0 ]; then
   step "Running tests"

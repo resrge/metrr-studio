@@ -621,6 +621,8 @@ ipcMain.handle('app:init', async () => {
     engine: {
       loaded: Boolean(engine),
       loadError: engineLoadError,
+      // Installed copy: a missing engine is a broken install, not a build step for a developer.
+      packaged: app.isPackaged,
       startError: engineStartError,
       version: engine ? engine.engineVersion() : null,
       captureSupported: engine ? engine.captureSupported() : false,
@@ -1888,6 +1890,7 @@ if (process.platform === 'darwin') {
 }
 
 app.whenReady().then(async () => {
+  if (engineLoadError) logCrash('engine-load', { error: engineLoadError, path: enginePath });
   if (secondary) return;
   migrateFromOldName();
   const saved = readJson('settings.json', {});

@@ -70,6 +70,8 @@ curl -fL --retry 3 -o ffmpeg.tar.xz "https://ffmpeg.org/releases/ffmpeg-$FFMPEG_
 tar -xf ffmpeg.tar.xz
 cd "ffmpeg-$FFMPEG_VERSION"
 # pkg-config must hand x264/libvpx's static link flags to FFmpeg's shared libraries.
+# Nothing may come from Homebrew: FFmpeg would happily link e.g. Homebrew's liblzma, which isn't
+# on people's Macs (0.21.0's Intel build couldn't load its engine because of it).
 ./configure --prefix="$PREFIX" \
   --arch="$ARCH" --cc=clang \
   --enable-shared --disable-static --install-name-dir='@rpath' \
@@ -77,7 +79,7 @@ cd "ffmpeg-$FFMPEG_VERSION"
   --disable-programs --disable-doc --disable-avdevice --disable-avfilter \
   --enable-videotoolbox --enable-audiotoolbox --enable-securetransport \
   --enable-libx264 --enable-libvpx \
-  --disable-sdl2 --disable-xlib --disable-libxcb --disable-iconv \
+  --disable-sdl2 --disable-xlib --disable-libxcb --disable-iconv --disable-lzma \
   --pkg-config-flags=--static \
   --extra-cflags="$FLAGS -I$PREFIX/include" \
   --extra-ldflags="$FLAGS -L$PREFIX/lib -Wl,-rpath,@loader_path"
@@ -86,6 +88,17 @@ make install
 
 cd "$ROOT"
 rm -rf "$WORK"
+# Only macOS's own libraries and each other (@rpath) are allowed.
+for lib in "$PREFIX"/lib/lib*.*.dylib; do
+  [ -L "$lib" ] && continue
+  bad=$(otool -L "$lib" | tail -n +2 | awk '{print $1}' | grep -v -e '^@rpath/' -e '^/usr/lib/' -e '^/System/Library/' || true)
+  if [ -n "$bad" ]; then
+    echo "$(basename "$lib") links libraries people won't have:" >&2
+    echo "$bad" >&2
+    rm -rf "$PREFIX"
+    exit 1
+  fi
+done
 # Drop the static helper libraries; only FFmpeg's dylibs and headers are needed from here on.
 rm -f "$PREFIX"/lib/libx264.a "$PREFIX"/lib/libvpx.a
 echo
