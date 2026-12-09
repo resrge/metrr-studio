@@ -1,8 +1,8 @@
 {
   "name": "metrr-studio",
   "productName": "Metrr Studio",
-  "version": "0.21.0",
-  "buildStamp": "20261207",
+  "version": "0.21.1",
+  "buildStamp": "20261208",
   "description": "Streaming and recording studio with its own native engine.",
   "private": true,
   "main": "app/main.js",

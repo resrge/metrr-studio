@@ -13,6 +13,12 @@ Electron UI ──collection JSON──▶ Rust engine
                                        record: same encoders, multitrack AAC → MP4 / MKV
 ```
 
+## 0.21.1: fewer dropped frames while recording
+
+- **Settings → Output → Recording encoder** and **Sources on their own**: recordings, the replay buffer and editable-recording sources can use another encoder (an AMD or Intel processor's graphics, say) than the stream, so one GPU encoder isn't making a dozen videos at once. If the chosen one can't start, the recording falls back to the stream's encoder.
+- Recordings that share NVENC with an Enhanced Broadcasting stream use preset P4.
+- The overload warning counts Enhanced Broadcasting tracks and names the idle encoder to use.
+
 ## 0.21.0: Metrr Studio on macOS
 
 Metrr now runs on Macs with **macOS 14.2 (Sonoma) or later**, Intel and Apple silicon, as well as on Windows.

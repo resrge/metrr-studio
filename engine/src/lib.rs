@@ -154,6 +154,9 @@ pub struct OutputOptions {
     pub renditions: Option<Vec<RenditionOptions>>,
     /// A source on its own (`source` set): only record it while it's on the program.
     pub only_live: Option<bool>,
+    /// NVENC preset ("p1".."p7") for this output; unset = Metrr's default (p5). Lighter presets
+    /// let more encodes share one GPU encoder (a recording next to an Enhanced Broadcasting stream).
+    pub preset: Option<String>,
 }
 
 /// One video track of an Enhanced Broadcasting stream (from Twitch's GetClientConfiguration).
@@ -637,6 +640,7 @@ pub fn start_output(options: OutputOptions) -> AsyncTask<EngineTask<()>> {
                 codec: options.codec.unwrap_or_else(|| "h264".into()),
                 segment_seconds: options.segment_minutes.unwrap_or(0).min(24 * 60) * 60,
                 only_live: options.only_live.unwrap_or(false),
+                preset: options.preset.filter(|p| matches!(p.as_str(), "p1" | "p2" | "p3" | "p4" | "p5" | "p6" | "p7")).unwrap_or_default(),
                 renditions: if is_stream {
                     options
                         .renditions

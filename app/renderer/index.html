@@ -914,9 +914,17 @@
       </div>
 
       <div class="modal-body" data-panel="output" hidden>
-        <label class="field"><span>Video encoder</span>
-          <select id="sEncoder"><option value="auto">Auto (best available)</option></select>
-        </label>
+        <div class="field-row">
+          <label class="field"><span>Stream encoder</span>
+            <select id="sEncoder"><option value="auto">Auto (best available)</option></select>
+          </label>
+          <label class="field"><span>Recording encoder</span>
+            <select id="sRecordEncoder" title="Recordings, the vertical recording and the replay buffer. A second encoder (the CPU's graphics, say) takes the load off the one streaming."><option value="">Same as the stream</option></select>
+          </label>
+          <label class="field"><span>Sources on their own</span>
+            <select id="sIsoEncoder" title="Sources recorded on their own for editing (Editable recording)"><option value="">Same as the recording</option></select>
+          </label>
+        </div>
         <div class="field-row">
           <label class="field"><span>Stream bitrate (kbps)</span><input id="sStreamBitrate" type="number" min="500" max="50000" step="250" /></label>
           <label class="field"><span>Stream resolution</span>

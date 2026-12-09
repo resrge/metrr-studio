@@ -102,6 +102,11 @@ const defaultSettings = () => ({
   recordFormat: 'mp4',
   recordTracks: [0],
   encoder: 'auto',
+  // 0.21.1: recordings (and the replay buffer) on their own encoder, e.g. the stream on the NVIDIA
+  // card and the recording on the CPU's AMD graphics, so they don't fight over one encoder chip.
+  // '' = same as the stream. isoEncoder: sources on their own; '' = same as the recording.
+  recordEncoder: '',
+  isoEncoder: '',
   streamBitrateKbps: 6000,
   streamTrack: 0,
   // Twitch VOD track: a second audio mix saved as the VOD and clips (-1 = off). Track 2 is the
@@ -970,6 +975,7 @@ ipcMain.handle('settings:update', async (_e, patch) => {
   if (patch.fps !== undefined && patch.fps !== settings.fps) browserSources.setFps(patch.fps);
   const plain = ['bitrateKbps', 'recordFormat', 'recordTracks', 'encoder', 'streamBitrateKbps', 'streamTrack', 'vodTrack', 'editableRecording', 'editableOnlyLive'];
   if (['h264', 'hevc', 'av1'].includes(patch.recordCodec)) settings.recordCodec = patch.recordCodec;
+  for (const k of ['recordEncoder', 'isoEncoder']) if (['', 'auto', 'nvenc', 'amf', 'qsv', 'vt', 'x264'].includes(patch[k])) settings[k] = patch[k];
   if (['auto', 'canvas', '1080', '720'].includes(patch.streamResolution)) settings.streamResolution = patch.streamResolution;
   if (Number.isFinite(patch.segmentMinutes)) settings.segmentMinutes = Math.round(Math.min(720, Math.max(0, patch.segmentMinutes)));
   if (patch.replay && typeof patch.replay === 'object') {
@@ -1024,7 +1030,7 @@ ipcMain.handle('settings:update', async (_e, patch) => {
 });
 
 // --- Profiles (0.19): named sets of stream + output settings, switched from the top bar ---------
-const PROFILE_KEYS = ['stream', 'streamBitrateKbps', 'streamResolution', 'streamTrack', 'vodTrack', 'encoder', 'bitrateKbps', 'audioBitrateKbps', 'recordFormat', 'recordCodec', 'recordTracks', 'segmentMinutes', 'destinations', 'vertical', 'canvasWidth', 'canvasHeight', 'fps'];
+const PROFILE_KEYS = ['stream', 'streamBitrateKbps', 'streamResolution', 'streamTrack', 'vodTrack', 'encoder', 'recordEncoder', 'isoEncoder', 'bitrateKbps', 'audioBitrateKbps', 'recordFormat', 'recordCodec', 'recordTracks', 'segmentMinutes', 'destinations', 'vertical', 'canvasWidth', 'canvasHeight', 'fps'];
 const snapshotProfile = () => JSON.parse(JSON.stringify(Object.fromEntries(PROFILE_KEYS.map((k) => [k, settings[k]]))));
 const busyOutputs = () => ['stream', 'record', 'stream-v', 'record-v'].some((id) => outputRunning(id));
 
@@ -1192,13 +1198,80 @@ ipcMain.on('projector:fullscreen', (e) => {
   if (w) w.setFullScreen(!w.isFullScreen());
 });
 
+// --- Which encoder each output uses, and how busy the encoders are (0.21.1) -------------------------
+/** "NVIDIA NVENC H.264 × 7 tracks" → "nvenc"; "" when unknown. */
+function encoderIdOf(name = '') {
+  if (/NVENC/i.test(name)) return 'nvenc';
+  if (/AMF/i.test(name)) return 'amf';
+  if (/QuickSync|QSV/i.test(name)) return 'qsv';
+  if (/VideoToolbox/i.test(name)) return 'vt';
+  if (/x264|x265|Software|SVT/i.test(name)) return 'x264';
+  return '';
+}
+/** The encoder for recordings ('record') or sources on their own ('iso'). */
+function encoderFor(kind) {
+  const record = settings.recordEncoder || settings.encoder;
+  return kind === 'iso' ? settings.isoEncoder || record : record;
+}
+/** Video encodes running now, by encoder: an Enhanced Broadcasting stream counts each track. */
+function encodeLoad() {
+  const load = { total: 0, by: {} };
+  try {
+    for (const o of engine?.getStatus().outputs || []) {
+      if (['stopped', 'error'].includes(o.state) || !o.encoder) continue;
+      const n = Number(/× (\d+) tracks/.exec(o.encoder)?.[1]) || 1;
+      const id = encoderIdOf(o.encoder) || 'other';
+      load.total += n;
+      load.by[id] = (load.by[id] || 0) + n;
+    }
+  } catch {
+    /* engine busy: report nothing */
+  }
+  return load;
+}
+/** The encoder the running stream uses, or ''. */
+const streamEncoderId = () => {
+  try {
+    return encoderIdOf((engine?.getStatus().outputs || []).find((o) => o.id === 'stream' && !['stopped', 'error'].includes(o.state))?.encoder);
+  } catch {
+    return '';
+  }
+};
+/**
+ * Start a recording output on its chosen encoder. If that one can't open (no AMD graphics, say),
+ * fall back to the stream's encoder and say so, rather than not recording at all.
+ */
+async function startOnEncoder(opts, notices) {
+  try {
+    return await requireEngine().startOutput(opts);
+  } catch (err) {
+    if (!opts.encoder || opts.encoder === settings.encoder) throw err;
+    trace('recording encoder fallback', { wanted: opts.encoder, error: String(err?.message || err) });
+    notices.push(`The recording couldn't use the encoder chosen in Settings → Output (${String(err?.message || err).replace(/\.?$/, '')}), so it uses the stream's.`);
+    return requireEngine().startOutput({ ...opts, encoder: settings.encoder, preset: undefined });
+  }
+}
+/**
+ * NVENC preset for a recording: Metrr's default, or p4 when the recording shares the encoder with
+ * an Enhanced Broadcasting stream (several tracks already on it). At recording bitrates p4 looks
+ * the same and leaves room so the stream doesn't drop frames.
+ */
+function recordPreset(encoder) {
+  const shared = streamEncoderId();
+  const mine = encoder === 'auto' || !encoder ? shared : encoder;
+  return shared === 'nvenc' && mine === 'nvenc' && (encodeLoad().by.nvenc || 0) > 1 ? 'p4' : undefined;
+}
+
 ipcMain.handle('record:start', async () => {
   const ext = settings.recordFormat === 'mkv' ? 'mkv' : 'mp4';
   const name = `Recording ${timestamp()}`;
+  const notices = [];
+  const recEncoder = encoderFor('record');
   const options = {
     id: 'record',
     container: ext,
-    encoder: settings.encoder,
+    encoder: recEncoder,
+    preset: recordPreset(recEncoder),
     codec: settings.recordCodec || 'h264',
     bitrateKbps: settings.bitrateKbps,
     audioBitrateKbps: settings.audioBitrateKbps,
@@ -1212,19 +1285,19 @@ ipcMain.handle('record:start', async () => {
     const file = path.join(settings.outputDir, `${name}.${ext}`);
     // Long streams in parts (editable recordings stay one file: their timeline points into it).
     options.segmentMinutes = settings.segmentMinutes || 0;
-    await requireEngine().startOutput({ ...options, path: file });
+    await startOnEncoder({ ...options, path: file }, notices);
     let verticalFile = null;
     if (withVertical) {
       verticalFile = path.join(settings.outputDir, `${name} (vertical).${ext}`);
       try {
-        await requireEngine().startOutput(verticalOptions(verticalFile));
+        await startOnEncoder(verticalOptions(verticalFile), notices);
         verticalWithMain = true;
       } catch (err) {
         verticalFile = null;
         trace('vertical recording failed', String(err?.message || err));
       }
     }
-    return { file, verticalFile };
+    return { file, verticalFile, ...(await loadReport(notices)) };
   }
   // Editable: everything in a folder of its own.
   const { EditableRecording } = require('./editable-recording');
@@ -1242,23 +1315,35 @@ ipcMain.handle('record:start', async () => {
     log: (what, details) => trace(what, details),
   });
   const skipped = await rec.start(
-    (stems) => requireEngine().startOutput({ ...options, path: file, stems }),
-    (stems) => requireEngine().startOutput(verticalOptions(verticalFile, stems)),
+    (stems) => startOnEncoder({ ...options, path: file, stems }, notices),
+    (stems) => startOnEncoder(verticalOptions(verticalFile, stems), notices),
   );
   verticalWithMain = rec.verticalStarted;
   editable = rec;
   trace('editable recording', { folder, stems: rec.stems.length, sources: rec.isos.length, vertical: rec.verticalStarted });
-  // How many videos the GPU's encoder makes at once now (one RTX card has one encoder chip): past
-  // about five at 1080p60 and up, it falls behind and every output drops frames.
-  let encodes = 0;
-  try {
-    encodes = (engine.getStatus().outputs || []).filter((o) => !['stopped', 'error'].includes(o.state)).length;
-  } catch {
-    encodes = 0;
-  }
-  if (encodes >= 6) trace('editable recording: heavy', { encodes });
-  return { file, verticalFile: rec.verticalStarted ? verticalFile : null, encodes, editable: { folder, stems: rec.stems.length, sources: rec.isos.map((i) => i.name), skipped, vertical: rec.verticalStarted } };
+  return { file, verticalFile: rec.verticalStarted ? verticalFile : null, ...(await loadReport(notices)), editable: { folder, stems: rec.stems.length, sources: rec.isos.map((i) => i.name), skipped, vertical: rec.verticalStarted } };
 });
+
+/**
+ * After a recording starts: how many videos each encoder makes at once now (an Enhanced
+ * Broadcasting stream counts every track). One GPU's encoder chip falls behind past about six at
+ * 1080p60 and up, and then the stream drops frames too. `busiest` names that encoder; `spare`
+ * names another encoder this PC has that sits idle (for Settings → Output → Recording encoder).
+ */
+async function loadReport(notices = []) {
+  const load = encodeLoad();
+  const [busiest, count] = Object.entries(load.by).sort((a, b) => b[1] - a[1])[0] || ['', 0];
+  let spare = '';
+  try {
+    if (!encoderList && engine) encoderList = await engine.listEncoders();
+    const have = new Set((encoderList || []).filter((e) => e.available && e.codec === 'h264').map((e) => e.id));
+    spare = ['amf', 'qsv', 'nvenc'].find((id) => id !== busiest && have.has(id) && !load.by[id]) || '';
+  } catch {
+    /* no list: no suggestion */
+  }
+  if (count >= 6) trace('encoders: heavy', { encodes: load.total, by: load.by, spare });
+  return { encodes: load.total, busiest: { id: busiest, count }, spare, notices };
+}
 
 /** The vertical recording started by Start Recording (stopped with it). */
 let verticalWithMain = false;
@@ -1481,7 +1566,7 @@ async function startReplay() {
   await requireEngine().startOutput({
     id: 'replay',
     replaySeconds: settings.replay.seconds,
-    encoder: settings.encoder,
+    encoder: encoderFor('record'),
     codec: settings.recordCodec || 'h264',
     bitrateKbps: settings.bitrateKbps,
     audioBitrateKbps: settings.audioBitrateKbps,
@@ -1509,7 +1594,8 @@ setInterval(() => {
     return;
   }
   const outs = live.map((o) => {
-    const before = healthSeen[o.id] || { frames: 0, dropped: 0 };
+    let before = healthSeen[o.id] || { frames: 0, dropped: 0 };
+    if (o.frames < before.frames || o.dropped < before.dropped) before = { frames: 0, dropped: 0 }; // restarted
     healthSeen[o.id] = { frames: o.frames, dropped: o.dropped };
     return `${o.id} [${o.encoder}] ${o.state} · ${Math.round(o.kbps)} kbps · +${o.frames - before.frames} frames, +${o.dropped - before.dropped} dropped (total ${o.dropped})`;
   });
@@ -1613,7 +1699,7 @@ ipcMain.handle('vrecord:start', async () => {
     id: 'record-v',
     path: file,
     container: ext,
-    encoder: settings.encoder,
+    encoder: encoderFor('record'),
     codec: settings.recordCodec || 'h264',
     segmentMinutes: settings.segmentMinutes || 0,
     bitrateKbps: settings.bitrateKbps,

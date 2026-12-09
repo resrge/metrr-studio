@@ -135,7 +135,8 @@ class EditableRecording {
           id,
           path: file,
           container: 'mkv',
-          encoder: this.settings.encoder,
+          // Their own encoder if one is set (Settings → Output), else the recording's.
+          encoder: this.settings.isoEncoder || this.settings.recordEncoder || this.settings.encoder,
           bitrateKbps: this.settings.bitrateKbps,
           source: JSON.stringify(iso.source),
           // Only while it's on the program (its scene is live): less for the encoder to do.

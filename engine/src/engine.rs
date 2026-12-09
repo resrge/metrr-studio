@@ -72,6 +72,8 @@ pub struct OutputRequest {
     pub segment_seconds: u32,
     /// Enhanced Broadcasting: the video tracks (from the main and/or vertical canvas). Empty: one.
     pub renditions: Vec<crate::output::Rendition>,
+    /// NVENC preset for the program / vertical output ("" = default); sources on their own use p2.
+    pub preset: String,
     /// A source on its own: only record while it's on the program (its scene is live).
     pub only_live: bool,
 }
@@ -500,7 +502,7 @@ fn open_output(id: &str, request: OutputRequest, path: Option<String>, iso: Opti
         // Sources on their own: NVENC's fast preset and no B-frames. Several of them run next to
         // the stream and the recording on one GPU encoder, and the program is what viewers see.
         b_frames: iso.as_ref().map(|_| 0),
-        preset: if iso.is_some() { "p2".into() } else { String::new() },
+        preset: if iso.is_some() { "p2".into() } else { request.preset.clone() },
         profile: String::new(),
     };
     let (audio_tx, audio_rx) = mpsc::channel();

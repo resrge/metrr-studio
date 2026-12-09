@@ -95,6 +95,22 @@ const ltr = (p) => `\u200E${p}\u200E`;
 const canvasW = () => state.settings.canvasWidth;
 const canvasH = () => state.settings.canvasHeight;
 
+const ENCODER_NAMES = { nvenc: 'NVIDIA', amf: 'AMD', qsv: 'Intel Quick Sync', vt: 'Apple VideoToolbox', x264: 'CPU (x264)' };
+/**
+ * After a recording starts: a warning when one encoder makes six or more videos at once (an
+ * Enhanced Broadcasting stream counts every track), since it falls behind and every output,
+ * the stream too, drops frames. Suggests the idle encoder this PC has, if any.
+ */
+function encoderOverload(r) {
+  const busy = r?.busiest;
+  if (!busy || busy.count < 6 || busy.id === 'x264') return '';
+  const name = ENCODER_NAMES[busy.id] || 'the GPU';
+  const fix = r.spare
+    ? `Set Settings → Output → Recording encoder to ${ENCODER_NAMES[r.spare]}: it's idle, and the recording looks the same.`
+    : 'Turn off the vertical recording, Dual Format or “Record on its own” on sources you won’t edit, or lower Enhanced Broadcasting’s Max tracks.';
+  return `Heads up: the ${name} encoder is making ${busy.count} videos at once (the stream’s tracks, the recording and each source on its own). That’s more than one encoder keeps up with, so the stream and recording can drop frames. ${fix}`;
+}
+
 function cleanError(err) {
   const msg = err && err.message ? err.message : String(err);
   return msg.replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
@@ -4957,12 +4973,12 @@ async function toggleRecording() {
         const parts = [`${e.stems} audio ${e.stems === 1 ? 'strip' : 'strips'} on ${e.stems === 1 ? 'its own track' : 'their own tracks'}`];
         if (e.sources.length) parts.push(`${e.sources.join(', ')} on ${e.sources.length === 1 ? 'its' : 'their'} own`);
         showMessage(`Editable recording: ${parts.join(', ')}${e.skipped.length ? `. Not recorded on its own: ${e.skipped.join('; ')}` : ''}`, e.skipped.length ? 'error' : '');
-        if (r.encodes >= 6) {
-          showMessage(`Heads up: ${r.encodes} videos are being encoded at once (the stream, the recording and each source on its own). That can be more than one GPU encoder keeps up with, and then frames drop. Untick “Record on its own” on sources you won't edit, or turn off Editable recording.`, 'error');
-        }
       } else {
         showMessage(`Recording to ${baseName(file)}`);
       }
+      for (const n of r?.notices || []) showMessage(n, 'error');
+      const heavy = encoderOverload(r);
+      if (heavy) showMessage(heavy, 'error');
     }
   } catch (err) {
     showMessage(cleanError(err), 'error');
@@ -5533,6 +5549,14 @@ async function openSettings(tab = 'stream') {
     enc.appendChild(opt);
   }
   enc.value = s.encoder || 'auto';
+  // Recording and per-source encoders: the same list, with "same as" first.
+  for (const [id, same, val] of [['sRecordEncoder', 'Same as the stream', s.recordEncoder], ['sIsoEncoder', 'Same as the recording', s.isoEncoder]]) {
+    const sel = $(id);
+    sel.innerHTML = `<option value="">${same}</option>`;
+    for (const o of [...enc.options].slice(1)) sel.appendChild(o.cloneNode(true));
+    sel.value = val || '';
+    if (sel.selectedOptions[0]?.disabled || sel.value !== (val || '')) sel.value = '';
+  }
   // Which codecs this PC can record (any encoder for it works).
   for (const opt of $('sCodec').options) {
     const ok = opt.value === 'h264' || state.encoders.some((e) => e.codec === opt.value && e.available);
@@ -5568,6 +5592,8 @@ $('sApply').addEventListener('click', async () => {
     editableOnlyLive: $('sEditableLive').checked,
     recordTracks: recordTracks.length ? recordTracks : [0],
     encoder: $('sEncoder').value || 'auto',
+    recordEncoder: $('sRecordEncoder').value,
+    isoEncoder: $('sIsoEncoder').value,
     streamBitrateKbps: clamp(Number($('sStreamBitrate').value) || 6000, 500, 50000),
     streamResolution: $('sStreamRes').value,
     streamTrack: Number($('sStreamTrack').value) || 0,

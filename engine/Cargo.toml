@@ -1,6 +1,6 @@
 [package]
 name = "engine"
-version = "0.21.0"
+version = "0.21.1"
 edition = "2021"
 description = "Metrr Studio native capture / compositing / effects / encoding engine"
 license = "GPL-2.0-or-later"
