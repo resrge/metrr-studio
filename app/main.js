@@ -2,6 +2,7 @@
 const { app, BrowserWindow, ipcMain, dialog, shell, safeStorage, crashReporter, nativeImage, globalShortcut, screen, net, Menu } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
+const strataLink = require('./strata-link');
 
 // ---------------------------------------------------------------------------
 // Engine
@@ -1411,15 +1412,15 @@ async function listGpus() {
 }
 
 /** Ask Twitch which tracks to send. Throws EnhancedError (with .fallback) when it can't. */
-async function enhancedPlan(key) {
+async function enhancedPlan(key, { noDual = false } = {}) {
   const v = lastEngineCollection?.vertical || {};
-  const vertical = settings.stream.dualFormat ? { width: Number(v.width) || 1080, height: Number(v.height) || 1920 } : null;
+  const vertical = settings.stream.dualFormat && !noDual ? { width: Number(v.width) || 1080, height: Number(v.height) || 1920 } : null;
   const post = EB.buildPost({
     key,
     version: app.getVersion(),
     canvas: { width: settings.canvasWidth, height: settings.canvasHeight, fps: settings.fps },
     vertical,
-    gpus: EB.orderGpus(await listGpus(), (() => { try { return engine?.getStatus().adapter; } catch { return ''; } })()),
+    gpus: EB.encodingGpus(await listGpus(), (() => { try { return engine?.getStatus().adapter; } catch { return ''; } })(), settings.encoder),
     maxTracks: settings.stream.maxTracks || null,
     maxKbps: settings.stream.maxKbps || null,
     vodTrack: (settings.vodTrack ?? -1) >= 0 && settings.vodTrack !== settings.streamTrack,
@@ -1427,7 +1428,8 @@ async function enhancedPlan(key) {
   trace('enhanced broadcasting: asking Twitch', { canvases: post.preferences.canvases.length, gpus: post.capabilities.gpu?.map((g) => g.model) });
   const config = await EB.getConfig(post, (url, o) => require('electron').net.fetch(url, o));
   const plan = EB.planFrom(config, { key, canvas: { fps: settings.fps }, vertical, encoder: settings.encoder, rtmps: /^rtmps:/i.test(streamServer()) });
-  trace('enhanced broadcasting: plan', { tracks: plan.tracks, configId: plan.configId, warning: plan.warning ? 'yes' : 'no' });
+  trace('enhanced broadcasting: plan', { tracks: plan.tracks, configId: plan.configId, warning: plan.warning ? 'yes' : 'no', limits: { maxTracks: settings.stream.maxTracks || null, maxKbps: settings.stream.maxKbps || null } });
+  trace('enhanced broadcasting: tracks', plan.detail);
   return plan;
 }
 
@@ -1448,16 +1450,21 @@ function streamSize() {
   return { width: even((h * cw) / ch), height: h };
 }
 
-ipcMain.handle('stream:start', async () => {
+/**
+ * Start the main stream: Enhanced Broadcasting (Twitch) when it's on, else one track.
+ * `noDual` / `noEnhanced`: this stream only, without the vertical tracks or without Enhanced
+ * Broadcasting (after Twitch kept closing it, see the stream watch below).
+ */
+async function startMainStream({ noDual = false, noEnhanced = false } = {}) {
   const server = streamServer();
   const key = loadStreamKey();
   if (!server) throw new Error('Set your stream server in Settings → Stream.');
   if (!key) throw new Error('Add your stream key in Settings → Stream.');
   const problems = [];
   let enhanced = null;
-  if (settings.stream.service === 'twitch' && settings.stream.enhanced) {
+  if (settings.stream.service === 'twitch' && settings.stream.enhanced && !noEnhanced) {
     try {
-      const plan = await enhancedPlan(key);
+      const plan = await enhancedPlan(key, { noDual });
       await requireEngine().startOutput({
         id: 'stream',
         url: plan.url,
@@ -1491,6 +1498,12 @@ ipcMain.handle('stream:start', async () => {
     });
     if (size) trace('stream: scaled', `${settings.canvasWidth}x${settings.canvasHeight} → ${size.width}x${size.height}`);
   }
+  streamWatch = { started: Date.now(), closes: [], reconnects: 0, liveSince: 0, enhanced: Boolean(enhanced), dual: Boolean(enhanced?.dual), noDual, noEnhanced };
+  return { problems, enhanced };
+}
+
+ipcMain.handle('stream:start', async () => {
+  const { problems, enhanced } = await startMainStream();
   // Multistream: every switched-on destination goes live with the main stream. One that can't
   // start (no key, refused) doesn't stop the others: its error shows in the stats panel.
   for (const d of settings.destinations.filter((x) => x.enabled)) {
@@ -1575,6 +1588,61 @@ async function startReplay() {
 }
 ipcMain.handle('replay:start', () => startReplay());
 
+// --- Stream watch (0.22.1) -----------------------------------------------------------------------------
+// Every time the main stream's connection closes, the log gets why (the server's error), how long
+// it had been up, and each track's bitrate. And when Twitch keeps hanging up on an Enhanced
+// Broadcasting stream right after it connects (3 times in 2 minutes), the stream goes on without
+// the vertical tracks, then without Enhanced Broadcasting, rather than reconnecting forever.
+let streamWatch = null;
+let streamFallingBack = false;
+const CLOSED_BY_SERVER = /End of file|Write failed|Broken pipe|Connection reset|refused|I\/O error|Error number -10054|-32/i;
+function toWindow(ch, data) {
+  if (win && !win.isDestroyed()) win.webContents.send(ch, data);
+}
+setInterval(async () => {
+  const w = streamWatch;
+  if (!engine || !w || streamFallingBack) return;
+  let o;
+  try {
+    o = (engine.getStatus().outputs || []).find((x) => x.id === 'stream');
+  } catch {
+    return;
+  }
+  if (!o || ['stopped', 'error'].includes(o.state)) {
+    streamWatch = null;
+    return;
+  }
+  const now = Date.now();
+  if (o.state === 'live' && !w.liveSince) w.liveSince = now;
+  if (o.reconnects > w.reconnects) {
+    w.reconnects = o.reconnects;
+    const liveFor = w.liveSince ? Math.round((now - w.liveSince) / 1000) : 0;
+    w.liveSince = 0;
+    trace('stream: connection closed', { error: o.error || '', reconnects: o.reconnects, upSeconds: liveFor, trackKbps: (o.trackKbps || []).map((k) => Math.round(k)) });
+    if (CLOSED_BY_SERVER.test(o.error || '') && liveFor < 30) w.closes.push(now);
+  }
+  w.closes = w.closes.filter((t) => now - t < 120000);
+  if (w.closes.length < 3 || !w.enhanced) return;
+
+  const next = w.dual ? { noDual: true, noEnhanced: false } : { noDual: true, noEnhanced: true };
+  const message = w.dual
+    ? 'Twitch kept closing the stream with Dual Format on, so it’s going out without the vertical version for now. Dual Format stays on in Settings for next time; the log has Twitch’s reason.'
+    : 'Twitch kept closing the Enhanced Broadcasting stream, so it’s going out as a normal stream for now. The log has Twitch’s reason.';
+  trace('stream: falling back', { ...next, error: o.error || '' });
+  streamFallingBack = true;
+  toWindow('stream:restarting', { message });
+  try {
+    await engine.stopOutput('stream').catch(() => {});
+    const r = await startMainStream(next);
+    toWindow('stream:restarted', { message, enhanced: r.enhanced, problems: r.problems });
+  } catch (err) {
+    trace('stream: fallback failed', String(err?.message || err));
+    toWindow('stream:restarted', { message: `${message} Starting it again didn’t work: ${err?.message || err}`, failed: true });
+  } finally {
+    streamFallingBack = false;
+  }
+}, 2000).unref?.();
+
 // --- Output health in the log (0.20.1) ---------------------------------------------------------------
 // Once a minute while anything is live or recording: each output's encoder, frames, drops and
 // bitrate, and how the renderer keeps up. Enough to tell an overloaded encoder from a slow network
@@ -1597,7 +1665,9 @@ setInterval(() => {
     let before = healthSeen[o.id] || { frames: 0, dropped: 0 };
     if (o.frames < before.frames || o.dropped < before.dropped) before = { frames: 0, dropped: 0 }; // restarted
     healthSeen[o.id] = { frames: o.frames, dropped: o.dropped };
-    return `${o.id} [${o.encoder}] ${o.state} · ${Math.round(o.kbps)} kbps · +${o.frames - before.frames} frames, +${o.dropped - before.dropped} dropped (total ${o.dropped})`;
+    const tracks = (o.trackKbps || []).length > 1 ? ` (tracks ${o.trackKbps.map((k) => Math.round(k)).join(' / ')})` : '';
+    const err = o.state === 'reconnecting' && o.error ? ` · ${o.error}` : '';
+    return `${o.id} [${o.encoder}] ${o.state} · ${Math.round(o.kbps)} kbps${tracks} · +${o.frames - before.frames} frames, +${o.dropped - before.dropped} dropped (total ${o.dropped})${err}`;
   });
   trace('health', `render ${(st.renderFps || 0).toFixed(1)}/${st.fps} fps, ${(st.frameMs || 0).toFixed(1)} ms, lagged ${st.laggedFrames || 0} · ${outs.join(' | ')}`);
 }, 60000).unref?.();
@@ -1731,6 +1801,14 @@ ipcMain.handle('stream:set-bitrate', (_e, kbps) => {
 ipcMain.handle('screenshot:save', () => {
   const file = path.join(settings.outputDir, `Screenshot ${timestamp()}.png`);
   return requireEngine().saveScreenshot(file);
+});
+
+// ---- Strata Link (graphics sent from Strata, kept up to date) ----
+ipcMain.handle('strata:list', () => strataLink.listLinks());
+ipcMain.handle('strata:prepare', (_e, id) => strataLink.prepare(id));
+ipcMain.handle('strata:edit', async (_e, id) => {
+  const f = await strataLink.strataFileFor(id);
+  return f ? (await shell.openPath(f)) === '' : false;
 });
 
 ipcMain.handle('dialog:image', async () => {
@@ -1997,6 +2075,7 @@ app.whenReady().then(async () => {
   await startEngine();
   createWindow();
   community.start();
+  strataLink.start({ appData: app.getPath('appData'), userData: app.getPath('userData'), notify: (list) => win?.webContents.send('strata:links', list) });
   startRemote();
   scheduleUpdateChecks();
   app.on('activate', () => {

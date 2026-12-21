@@ -772,6 +772,70 @@ function renderSourceMenuExtras() {
     btn.textContent = `Scene: ${sc.name}`;
     box.appendChild(btn);
   }
+  // Graphics sent from Strata (they stay linked: edits there show up here)
+  const links = state.strataLinks || [];
+  for (const l of links) {
+    const btn = document.createElement('button');
+    btn.dataset.add = `strata:${l.id}`;
+    btn.textContent = `Strata: ${l.name}${l.animated ? ' (animated)' : ''}`;
+    btn.title = `${l.width}×${l.height} · from Strata${l.target === 'cutline' ? ' (sent to Cutline)' : ''} · stays up to date`;
+    box.appendChild(btn);
+  }
+  if (!links.length && window.studio.strataList) {
+    const btn = document.createElement('button');
+    btn.disabled = true;
+    btn.textContent = 'Strata graphic (send one with File → Send to Metrr Studio in Strata)';
+    box.appendChild(btn);
+  }
+}
+
+// ---- Strata Link: graphics made in Strata that stay up to date ----
+const strataSource = (prep) => (prep.animated
+  ? { type: 'media', paths: [prep.path], looping: true, restartOnShow: false }
+  : { type: 'image', path: prep.path });
+
+let strataSyncing = false;
+let strataAgain = false;
+/** Point every source that shows a Strata graphic at its newest version. */
+async function syncStrata() {
+  if (strataSyncing) { strataAgain = true; return; }
+  strataSyncing = true;
+  try {
+    const links = state.strataLinks || [];
+    let any = false;
+    for (const item of allItems()) {
+      const l = item.strata && links.find((x) => x.id === item.strata.id);
+      if (!l || l.rev <= (item.strata.rev || 0)) continue;
+      const prep = await window.studio.strataPrepare(l.id);
+      const sameSize = item.strata.width === prep.width && item.strata.height === prep.height;
+      item.source = strataSource(prep);
+      item.strata = { id: l.id, rev: prep.rev, width: prep.width, height: prep.height };
+      if (!sameSize) { state.sizes?.delete(item.id); item.pendingFit = 'auto'; }
+      any = true;
+    }
+    if (any) changed();
+  } catch (e) {
+    showMessage(`Couldn't update a Strata graphic: ${cleanError(e)}`, 'error');
+  } finally {
+    strataSyncing = false;
+    if (strataAgain) { strataAgain = false; syncStrata(); }
+  }
+}
+
+function startStrataSync() {
+  if (!window.studio.strataList) return;
+  window.studio.onStrataLinks((list) => { state.strataLinks = list; syncStrata(); });
+  // Twitch kept closing the stream: main restarts it a simpler way. Keep the Go Live button as it is meanwhile.
+  window.studio.onStreamRestarting?.(() => {
+    state.streamBusy = true;
+  });
+  window.studio.onStreamRestarted?.((info) => {
+    state.streamBusy = false;
+    if (info.enhanced) showMessage(`Enhanced Broadcasting: ${info.enhanced.tracks.length} tracks · ${info.enhanced.tracks.join(' · ')}`);
+    showMessage(info.message, 'error');
+    renderControls();
+  });
+  window.studio.strataList().then((list) => { state.strataLinks = list; syncStrata(); }).catch(() => {});
 }
 document.addEventListener('click', () => (els.sourceMenu.hidden = true));
 
@@ -798,6 +862,18 @@ els.sourceMenu.addEventListener('click', async (e) => {
       id: uid(), name: baseName(path), source: { type: 'image', path },
       transform: defaultTransform(), visible: true, locked: false, pendingFit: 'auto',
     };
+  } else if (kind.startsWith('strata:')) {
+    const link = (state.strataLinks || []).find((l) => l.id === kind.slice(7));
+    if (!link) return;
+    try {
+      const prep = await window.studio.strataPrepare(link.id);
+      item = makeItem(link.name, strataSource(prep), { pendingFit: 'auto', strata: { id: link.id, rev: prep.rev, width: prep.width, height: prep.height } });
+      if (prep.animated) itemAudio(item).muted = true;
+      showMessage(`Added “${link.name}” from Strata — changes you make there show up here.`);
+    } catch (e) {
+      showMessage(`Couldn't add it: ${cleanError(e)}`, 'error');
+      return;
+    }
   } else if (kind === 'gradient' || kind === 'noise') {
     item = newGeneratorItem(kind);
   } else if (kind === 'color') {
@@ -1067,6 +1143,10 @@ function sourceMenuEntries(item) {
   return [
     isPausedSource(item) && { label: 'Turn back on (paused after a crash)', action: () => resumePaused(JSON.stringify(item.source)) },
     isPausedSource(item) && '-',
+    item.strata && { label: 'Edit in Strata', action: async () => {
+      if (!(await window.studio.strataEdit(item.strata.id))) showMessage('Strata doesn’t know where that graphic’s document is (save it in Strata first).', 'error');
+    } },
+    item.strata && '-',
     { label: 'Rename', hint: 'F2', action: () => renameItem(item) },
     { label: item.visible ? 'Hide' : 'Show', action: () => ((item.visible = !item.visible), changed()) },
     { label: item.locked ? 'Unlock' : 'Lock', action: () => ((item.locked = !item.locked), changed()) },
@@ -5857,6 +5937,7 @@ function applyEngineInfo(gpu, startError) {
   });
   renderMixer();
   pushAudio();
+  startStrataSync();
 
   const vr = info.vaultReport;
   if (vr && (vr.restored.length || vr.relinked.length)) {

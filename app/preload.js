@@ -125,6 +125,13 @@ contextBridge.exposeInMainWorld('studio', {
   saveScreenshot: () => ipcRenderer.invoke('screenshot:save'),
 
   pickImage: () => ipcRenderer.invoke('dialog:image'),
+  strataList: () => ipcRenderer.invoke('strata:list'),
+  strataPrepare: (id) => ipcRenderer.invoke('strata:prepare', id),
+  strataEdit: (id) => ipcRenderer.invoke('strata:edit', id),
+  onStrataLinks: (fn) => ipcRenderer.on('strata:links', (_e, list) => fn(list)),
+  // The stream restarting by itself without Dual Format / Enhanced Broadcasting (0.22.1).
+  onStreamRestarting: (fn) => ipcRenderer.on('stream:restarting', (_e, info) => fn(info)),
+  onStreamRestarted: (fn) => ipcRenderer.on('stream:restarted', (_e, info) => fn(info)),
   pickFiles: (kind, multi = false) => ipcRenderer.invoke('dialog:open', kind, multi),
   listWindows: () => ipcRenderer.invoke('windows:list'),
   listFonts: () => ipcRenderer.invoke('fonts:list'),

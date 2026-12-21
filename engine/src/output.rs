@@ -461,11 +461,19 @@ fn track_thread(mut enc: VideoEnc, src: (u32, u32), size: (u32, u32), index: usi
         }
         true
     };
+    let mut misfits = 0u32;
     while let Ok((f, pts)) = rx.recv() {
         let (sw, sh) = (src.0 as usize, src.1 as usize);
         if f.y.len() < sw * sh || f.uv.len() < sw * sh / 2 {
+            // A frame from before the canvas changed size is fine; two seconds of them means this
+            // track gets nothing, and the server would wait for it. Say so (the stream reconnects).
+            misfits += 1;
+            if misfits == 120 {
+                return fail(format!("Video track {} gets frames of the wrong size (expects {}×{}); the vertical canvas may have changed size", index + 1, src.0, src.1));
+            }
             continue;
         }
+        misfits = 0;
         let target = src_frame.as_mut().unwrap_or(&mut frame);
         for (plane, data, rows) in [(0, &f.y, sh), (1, &f.uv, sh / 2)] {
             let stride = target.stride(plane);
@@ -504,6 +512,8 @@ struct Session {
     first_index: Option<u64>,
     bitrate_kbps: u32,
     bytes: u64,
+    /// Bytes sent per video track (Enhanced Broadcasting: shows which track goes over its bitrate).
+    track_bytes: Vec<u64>,
     /// Enhanced Broadcasting: frames say which canvas they're from. Otherwise every frame is ours.
     multi: bool,
 }
@@ -612,6 +622,14 @@ impl Session {
             }
         }
 
+        // A live stream with several video tracks: FFmpeg's interleaver holds every packet until each
+        // track has one (up to 10 s by default). One track running late then stalls the whole
+        // stream and the server hangs up; half a second at most keeps the main picture flowing.
+        if cfg.is_stream() && videos.len() > 1 {
+            unsafe {
+                (*octx.as_mut_ptr()).max_interleave_delta = 500_000;
+            }
+        }
         octx.write_header().map_err(|e| {
             if cfg.is_stream() {
                 format!("The server refused the stream (check the stream key): {e}")
@@ -625,7 +643,8 @@ impl Session {
             let n = format!("{} {}", display_name(v.id), codec_label(v.codec));
             if videos.len() > 1 { format!("{n} × {} tracks", videos.len()) } else { n }
         };
-        let mut session = Self { octx, videos, workers: Vec::new(), packets: None, name, audio, first_index: None, bitrate_kbps: cfg.bitrate_kbps, bytes: 0,
+        let track_bytes = vec![0; videos.len()];
+        let mut session = Self { octx, videos, workers: Vec::new(), packets: None, name, audio, first_index: None, bitrate_kbps: cfg.bitrate_kbps, bytes: 0, track_bytes,
             // One track from the main canvas (a stream scaled down from a bigger canvas) stays on
             // this thread, like any single-track output; several (Enhanced Broadcasting) get theirs.
             multi: cfg.renditions.len() > 1 || cfg.renditions.iter().any(|r| r.canvas == 1),
@@ -669,6 +688,9 @@ impl Session {
                     pkt.set_stream(w.stream);
                     pkt.rescale_ts(w.time_base, tb);
                     self.bytes += pkt.size() as u64;
+                    if let Some(b) = self.track_bytes.get_mut(i) {
+                        *b += pkt.size() as u64;
+                    }
                     if let Err(e) = pkt.write_interleaved(&mut self.octx) {
                         result = Err(format!("Write failed: {e}"));
                         break;
@@ -712,6 +734,9 @@ impl Session {
             pkt.set_stream(v.stream);
             pkt.rescale_ts(v.enc.time_base, tb);
             self.bytes += pkt.size() as u64;
+            if let Some(b) = self.track_bytes.get_mut(t) {
+                *b += pkt.size() as u64;
+            }
             pkt.write_interleaved(&mut self.octx).map_err(|e| format!("Write failed: {e}"))?;
         }
         Ok(())
@@ -850,6 +875,8 @@ pub struct OutputStats {
     pub seconds: f64,
     pub reconnects: u32,
     pub error: Option<String>,
+    /// Several video tracks: each one's bitrate over the last second, in track order.
+    pub track_kbps: Vec<f64>,
     /// The file being written now (changes when a recording starts a new part).
     pub path: Option<String>,
     /// Recordings split into parts: every part written so far, in order.
@@ -1010,6 +1037,7 @@ fn run(
 
         let mut window_start = Instant::now();
         let mut window_bytes = 0u64;
+        let mut window_tracks = session.track_bytes.clone();
         let mut part_started = Instant::now();
         let result: Result<(), String> = loop {
             match video_rx.recv_timeout(Duration::from_millis(10)) {
@@ -1031,6 +1059,7 @@ fn run(
                         }
                         part_started = Instant::now();
                         window_bytes = 0;
+                        window_tracks = session.track_bytes.clone();
                         let mut s = lock(&stats);
                         s.path = Some(next.clone());
                         s.parts.push(next);
@@ -1060,6 +1089,12 @@ fn run(
             if elapsed >= Duration::from_secs(1) {
                 let mut s = lock(&stats);
                 s.kbps = (session.bytes - window_bytes) as f64 * 8.0 / 1000.0 / elapsed.as_secs_f64();
+                s.track_kbps = if session.track_bytes.len() > 1 {
+                    session.track_bytes.iter().zip(&window_tracks).map(|(now, before)| now.saturating_sub(*before) as f64 * 8.0 / 1000.0 / elapsed.as_secs_f64()).collect()
+                } else {
+                    Vec::new()
+                };
+                window_tracks = session.track_bytes.clone();
                 s.seconds = started.elapsed().as_secs_f64();
                 window_bytes = session.bytes;
                 window_start = Instant::now();

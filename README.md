@@ -13,6 +13,17 @@ Electron UI ──collection JSON──▶ Rust engine
                                        record: same encoders, multitrack AAC → MP4 / MKV
 ```
 
+## 0.22.1: Dual Format streams that stay connected
+
+- Every Enhanced Broadcasting track is made on the stream's encoder, and Twitch is told only about the GPU that encodes (a Ryzen's built-in graphics no longer get a track).
+- A late track holds the stream up half a second at most (it was up to 10 s, long enough for Twitch to hang up).
+- If Twitch still keeps closing the stream, Metrr goes on without the vertical tracks, then without Enhanced Broadcasting, and says so.
+- The log records why each disconnect happened and each track's bitrate.
+
+## 0.22.0: graphics from Strata, always up to date
+
+- **Strata sources** (Sources → + → Strata: …): graphics sent from Strata with File → Send to Metrr Studio. They stay linked: edits saved in Strata (or made live) update the source in every scene. Animations play with full color and transparency. Right-click → Edit in Strata.
+
 ## 0.21.1: fewer dropped frames while recording
 
 - **Settings → Output → Recording encoder** and **Sources on their own**: recordings, the replay buffer and editable-recording sources can use another encoder (an AMD or Intel processor's graphics, say) than the stream, so one GPU encoder isn't making a dozen videos at once. If the chosen one can't start, the recording falls back to the stream's encoder.
@@ -389,7 +400,7 @@ The **import button** in the Scenes dock (or Settings → Backups → Import fro
 - **Where it looks:** it lists the collections on this PC (from `%APPDATA%\obs-studio\basic\scenes`). **Choose a .json file…** opens one from an overlay pack instead.
 - **Scenes:** imported with every source placed exactly as in OBS (alignment, bounding boxes, rotation, crop), plus hidden and locked states.
 - **Nested scenes like "Overlays"** become **shared bundles**, so you can edit them in place from any scene. **Audio-only scenes like "Audio"** become mixer strips. Groups become bundles too.
-- **Sources:** image, slideshow, media (local files and VLC playlists), browser (URL or local page), text (GDI+ and FreeType), color, display, window and game capture, and video capture devices (matched to your cameras by name).
+- **Sources:** image, Strata graphic (linked, updates itself), slideshow, media (local files and VLC playlists), browser (URL or local page), text (GDI+ and FreeType), color, display, window and game capture, and video capture devices (matched to your cameras by name).
 - **Audio:** desktop and mic devices (matched to your real devices by their Windows ID), Application Audio capture, plus volumes, mute, tracks, and the noise suppression, noise gate, compressor and gain filters.
 - **Transition:** Cut, Fade, Slide, Swipe or Stinger, including the stinger video and its switch point.
 - **Overlay packs from Etsy:** files that pointed at the creator's PC are found by name in the pack's folder. **Also look in** points it at another folder.

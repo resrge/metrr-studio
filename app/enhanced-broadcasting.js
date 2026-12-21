@@ -113,6 +113,19 @@ function orderGpus(gpus, adapter) {
   return [...(gpus || [])].sort((a, b) => score(b) - score(a) || (b.dedicated_video_memory || 0) - (a.dedicated_video_memory || 0));
 }
 
+/**
+ * The GPUs to tell Twitch about: only the one that encodes the stream. Metrr makes every track on
+ * one encoder, so listing the processor's graphics as well (a Ryzen with its graphics switched on)
+ * only invites a plan for a GPU it won't use. `encoder` picks AMD or Intel graphics when the
+ * stream is set to AMF or QuickSync; otherwise the first of orderGpus.
+ */
+function encodingGpus(gpus, adapter, encoder) {
+  const ordered = orderGpus(gpus, adapter);
+  const vendor = { nvenc: 0x10de, amf: 0x1002, qsv: 0x8086 }[encoder];
+  const pick = (vendor && ordered.find((g) => g.vendor_id === vendor)) || ordered[0];
+  return pick ? [pick] : [];
+}
+
 /** Windows build ("10.0.22631" → 22631) and a friendly name. */
 function systemOf(release = null, platform = process.platform, arch = process.arch) {
   // Not given: this computer's. On macOS that's Electron's real version ("15.7.7"); os.release()
@@ -212,6 +225,10 @@ function planFrom(config, o) {
   const encs = Array.isArray(config.encoder_configurations) ? config.encoder_configurations : [];
   if (!encs.length) throw new EnhancedError('Twitch didn’t send any video tracks.');
   const canvasFps = Math.round(o.canvas.fps) || 60;
+  // One encoder for every track: the stream's own if it's set, else the one Twitch named for
+  // track 0. (Twitch can name a different GPU's encoder per track; Metrr encodes on one GPU, and
+  // a track on the processor's graphics next to the recording can't keep up.)
+  const chosen = o.encoder && o.encoder !== 'auto' ? o.encoder : encoderOf(encs[0] && encs[0].type, '');
   const renditions = encs.slice(0, 8).map((e) => {
     const s = e.settings || {};
     const f = e.framerate && e.framerate.denominator ? e.framerate.numerator / e.framerate.denominator : canvasFps;
@@ -226,7 +243,8 @@ function planFrom(config, o) {
       bitrateKbps: Math.max(100, Math.round(Number(s.bitrate) || 0)),
       keyintSec: Number.isFinite(Number(s.keyint_sec)) ? Math.round(Number(s.keyint_sec)) || 2 : 2,
       bFrames: Math.max(0, Math.round(Number(s.bf) || 0)),
-      encoder: encoderOf(e.type, o.encoder),
+      encoder: chosen,
+      asked: String(e.type || ''),
       preset: typeof s.preset2 === 'string' ? s.preset2 : '',
       profile: typeof s.profile === 'string' ? s.profile : '',
     };
@@ -259,7 +277,10 @@ function planFrom(config, o) {
   const audioKbps = a0 && a0.settings && Number(a0.settings.bitrate) ? Math.max(64, Math.min(320, Math.round(Number(a0.settings.bitrate)))) : null;
 
   const tracks = renditions.map((r) => `${r.canvas === 1 ? 'Vertical ' : ''}${r.width}×${r.height} ${r.fps} fps · ${(r.bitrateKbps / 1000).toFixed(1)} Mbps`);
-  return { url, renditions, audioKbps, warning, tracks, configId: configId || '' };
+  // For the log: everything Twitch asked of each track (no key in it).
+  const detail = renditions.map((r) => `${r.canvas === 1 ? 'V ' : ''}${r.width}x${r.height}@${r.fps} ${r.bitrateKbps}k kf${r.keyintSec}s bf${r.bFrames} ${r.preset || '-'}/${r.profile || '-'} twitch:${r.asked || '?'} → ${r.encoder || 'auto'}`);
+  for (const r of renditions) delete r.asked;
+  return { url, renditions, audioKbps, warning, tracks, detail, configId: configId || '' };
 }
 
 /** Ask Twitch. `fetch` is injectable for tests. */
@@ -278,4 +299,4 @@ async function getConfig(post, fetchImpl = globalThis.fetch) {
   return j;
 }
 
-module.exports = { orderGpus, GO_LIVE_URL, SCHEMA, EnhancedError, buildPost, planFrom, getConfig, parseRegGpus, systemOf, encoderOf, textOf, capabilities };
+module.exports = { orderGpus, encodingGpus, GO_LIVE_URL, SCHEMA, EnhancedError, buildPost, planFrom, getConfig, parseRegGpus, systemOf, encoderOf, textOf, capabilities };

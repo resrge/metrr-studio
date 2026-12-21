@@ -198,6 +198,8 @@ pub struct OutputStatus {
     pub seconds: f64,
     pub reconnects: u32,
     pub error: Option<String>,
+    /// Enhanced Broadcasting: each video track's bitrate over the last second, in track order.
+    pub track_kbps: Vec<f64>,
     /// The render tick of its first frame: separate recordings line up by it.
     pub start_tick: Option<f64>,
     /// A recording in parts: every file written so far.
@@ -728,6 +730,7 @@ pub fn get_status() -> EngineStatus {
                 seconds: o.stats.seconds,
                 reconnects: o.stats.reconnects,
                 error: o.stats.error,
+                track_kbps: o.stats.track_kbps,
                 start_tick: o.start_tick.map(|t| t as f64),
                 parts: o.stats.parts,
             })

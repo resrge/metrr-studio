@@ -84,6 +84,26 @@ const EB = require('../app/enhanced-broadcasting');
   const odd = EB.planFrom({ ...config, encoder_configurations: [enc(0, 1921, 1081, 59.94, 6000)] }, { key: 'k', canvas: { fps: 60 }, vertical: null });
   assert.deepEqual([odd.renditions[0].width, odd.renditions[0].height, odd.renditions[0].fps], [1920, 1080, 60]);
   // Twitch's types → encoders
+  // 0.22.1: Twitch only hears about the GPU that encodes; every track uses one encoder.
+  const both = [{ model: 'AMD Radeon(TM) Graphics', vendor_id: 0x1002, dedicated_video_memory: 512 * 1024 ** 2 }, { model: 'NVIDIA GeForce RTX 5070', vendor_id: 0x10de, dedicated_video_memory: 12 * 1024 ** 3 }];
+  assert.deepEqual(EB.encodingGpus(both, '', 'auto').map((g) => g.model), ['NVIDIA GeForce RTX 5070']);
+  assert.deepEqual(EB.encodingGpus(both, '', 'amf').map((g) => g.model), ['AMD Radeon(TM) Graphics']);
+  assert.deepEqual(EB.encodingGpus([], '', 'auto'), []);
+  const mixed = EB.planFrom(
+    {
+      status: { result: 'success' },
+      encoder_configurations: [
+        { type: 'jim_nvenc', width: 1920, height: 1080, framerate: { numerator: 60, denominator: 1 }, settings: { bitrate: 7500 }, canvas_index: 0 },
+        { type: 'h264_texture_amf', width: 1080, height: 1920, framerate: { numerator: 60, denominator: 1 }, settings: { bitrate: 5000 }, canvas_index: 1 },
+      ],
+      ingest_endpoints: [{ protocol: 'RTMP', url_template: 'rtmp://ingest.example/app/{stream_key}' }],
+    },
+    { key: 'live_x', canvas: { fps: 60 }, vertical: { width: 1080, height: 1920 }, encoder: 'auto' },
+  );
+  assert.deepEqual(mixed.renditions.map((r) => r.encoder), ['nvenc', 'nvenc'], 'the vertical track stays on the stream\'s encoder');
+  assert.ok(mixed.detail[1].includes('twitch:h264_texture_amf → nvenc'));
+  assert.ok(!('asked' in mixed.renditions[1]));
+  assert.deepEqual(EB.planFrom({ ...{ status: { result: 'success' } }, encoder_configurations: [{ type: 'jim_nvenc', width: 1920, height: 1080, settings: { bitrate: 6000 } }], ingest_endpoints: [{ protocol: 'RTMP', url_template: 'rtmp://i/app/{stream_key}' }] }, { key: 'k', canvas: { fps: 60 }, vertical: null, encoder: 'amf' }).renditions[0].encoder, 'amf');
   assert.equal(EB.encoderOf('h264_texture_amf'), 'amf');
   assert.equal(EB.encoderOf('obs_qsv11_v2'), 'qsv');
   assert.equal(EB.encoderOf('something_new', 'nvenc'), 'nvenc');
