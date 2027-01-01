@@ -51,6 +51,25 @@ const test = async (name, fn) => { await fn(); passed++; console.log('  ok', nam
   });
 
   link.stop();
+  await test('Live Subathon: generator settings are read safely and the widget draws them', async () => {
+    const clean = link.cleanSubathon({ layout: 'bar', theme: 'neon', accent: 'javascript:x', goals: '50 Face reveal\n100 Tattoo', current: '37', junk: 1, title: 'x'.repeat(500) });
+    assert.equal(clean.layout, 'bar'); assert.equal(clean.accent, ''); assert.equal(clean.current, 37); assert.equal(clean.title.length, 60);
+    assert.equal(clean.junk, undefined);
+    assert.equal(link.cleanSubathon(null), null);
+    const m = link.cleanManifest({ source: 'strata', id: ID, rev: 3, file: `${ID}-3.png`, subathon: { layout: 'overlay' }, liveSubathon: true });
+    assert.equal(m.subathon.layout, 'overlay'); assert.equal(m.liveSubathon, true);
+    global.window = {};
+    require('../app/widgets/strata-subathon.js');
+    const S = global.window.StrataSubathon;
+    const spec = S.subathonTemplate({ ...clean, current: 60, timer: '12:34:56' });
+    assert.equal(spec.w, 1280);
+    assert.ok(spec.layers.find((l) => l.name === 'Count').content.startsWith('60 / 100'));
+    // render onto a fake canvas: every drawing call must exist
+    const calls = [];
+    const ctx = new Proxy({}, { get: (_t, k) => (k === 'canvas' ? {} : (...a) => calls.push(k)), set: () => true });
+    S.render(spec, { width: 0, height: 0, getContext: () => ctx });
+    assert.ok(calls.includes('fillText') && calls.includes('fill'));
+  });
   console.log(`strata: ${passed} passed`);
   process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });

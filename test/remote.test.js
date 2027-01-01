@@ -90,6 +90,31 @@ const { EditableRecording } = require('../app/editable-recording');
     ],
   });
   assert.deepEqual(isos.map((i) => i.name), ['Cam']);
+  assert.equal(isos[0].audio, null, 'no sound chosen: video only');
+
+  // 0.23: a source's own file can carry one strip's sound.
+  const withSound = EditableRecording.isosFrom({
+    scenes: [{ id: 'a', items: [{ id: '1', name: 'Elgato 4K S', iso: true, isoAudio: { id: 'hdmi', name: 'Elgato 4K S' }, source: { type: 'camera', device: 'e' } }, { id: '2', name: 'Anker', iso: true, isoAudio: { id: 'mic', name: 'Mic/Aux' }, source: cam }] }],
+  });
+  assert.deepEqual(withSound.map((i) => i.audio), [{ id: 'hdmi', name: 'Elgato 4K S' }, { id: 'mic', name: 'Mic/Aux' }]);
+  const started = [];
+  const os = require('node:os');
+  const fsx = require('node:fs');
+  const tmp = fsx.mkdtempSync(require('node:path').join(os.tmpdir(), 'metrr-iso-'));
+  const rec = new EditableRecording({
+    engine: { startOutput: async (o) => started.push(o), getStatus: () => ({ sources: [] }) },
+    folder: tmp,
+    file: require('node:path').join(tmp, 'Recording.mkv'),
+    settings: { encoder: 'auto', bitrateKbps: 20000 },
+    collection: { current: 'a', scenes: [{ id: 'a', items: [{ id: '1', name: 'Elgato 4K S', iso: true, isoAudio: { id: 'hdmi', name: 'Elgato 4K S' }, source: { type: 'camera', device: 'e' } }, { id: '2', name: 'Cam', iso: true, source: cam }] }] },
+    audio: { sources: [{ id: 'hdmi', name: 'Elgato 4K S', kind: 'input' }] },
+  });
+  await rec.start(async () => {});
+  const isoOpts = started.filter((o) => String(o.id).startsWith('iso:'));
+  assert.equal(isoOpts[0].audioStrip, 'hdmi');
+  assert.equal(isoOpts[0].audioStripName, 'Elgato 4K S');
+  assert.equal(isoOpts[1].audioStrip, undefined, 'video only');
+  fsx.rmSync(tmp, { recursive: true, force: true });
 
   console.log('remote + editable tests passed');
   process.exit(0);

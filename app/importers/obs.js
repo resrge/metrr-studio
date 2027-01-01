@@ -130,6 +130,42 @@ const AUDIO_KINDS = {
   sck_audio_capture: 'output',
 };
 
+/** A filter's colour (0xAABBGGRR) as #rrggbb. */
+const filterColor = (v, fallback) => {
+  if (!Number.isFinite(v)) return fallback;
+  const n = v >>> 0;
+  const hx = (x) => (x & 0xff).toString(16).padStart(2, '0');
+  return `#${hx(n)}${hx(n >> 8)}${hx(n >> 16)}`;
+};
+
+/**
+ * One OBS video filter → { effect } (a Metrr effect), or { why } it can't come over.
+ * OBS keeps similarity / smoothness / spill as 1–1000 (defaults 400 / 80 / 100).
+ */
+function convertVideoFilter(f) {
+  const s = f?.settings || {};
+  const enabled = f?.enabled !== false;
+  switch (f?.id) {
+    case 'chroma_key_filter':
+    case 'chroma_key_filter_v2': {
+      const type = s.key_color_type || 'green';
+      const color = type === 'blue' ? '#0000ff' : type === 'magenta' ? '#ff00ff' : type === 'custom' ? filterColor(s.key_color, '#00ff00') : '#00ff00';
+      const v = (x, d) => Math.min(1, Math.max(0, (Number.isFinite(x) ? x : d) / 1000));
+      return { effect: { kind: 'chromakey', enabled, p: [v(s.similarity, 400), v(s.smoothness, 80), v(s.spill, 100)], c: [color] } };
+    }
+    case 'clut_filter': {
+      const file = String(s.image_path || '');
+      if (!/\.cube$/i.test(file)) return { why: 'only .cube LUTs come over (this one is an image LUT)' };
+      return { effect: { kind: 'lut', enabled, p: [Math.min(1, Math.max(0, Number.isFinite(s.clut_amount) ? s.clut_amount : 1))], c: [], file } };
+    }
+    // The obs-backgroundremoval plugin.
+    case 'background_removal':
+      return { effect: { kind: 'bgremove', enabled, p: [Math.min(0.95, Math.max(0.05, Number.isFinite(s.threshold) ? s.threshold : 0.5)), 0.15], c: [] } };
+    default:
+      return null;
+  }
+}
+
 /** OBS audio filters → Metrr's filter chain (unsupported ones are reported). */
 function convertFilters(filters, report, owner) {
   const out = {};
@@ -422,10 +458,18 @@ function convertObs(obs, env) {
     };
   };
 
+  // Video filters Metrr has (0.23): chroma key, Apply LUT (.cube) and the background-removal
+  // plugin become effects on the source; the rest are listed as not brought over.
+  const videoEffects = new Map(); // source → effects
   for (const src of all) {
+    if (AUDIO_KINDS[kindOf(src)]) continue;
+    const fx = [];
     for (const f of src.filters || []) {
-      if (!AUDIO_KINDS[kindOf(src)]) report.unsupported.push({ what: `${f.name || f.id} filter`, on: src.name, why: 'video filters aren’t in Metrr yet' });
+      const e = convertVideoFilter(f);
+      if (e?.effect) fx.push(e.effect);
+      else report.unsupported.push({ what: `${f.name || f.id} filter`, on: src.name, why: e?.why || 'this video filter isn’t in Metrr yet' });
     }
+    if (fx.length) videoEffects.set(src, fx);
   }
 
   const bundles = [];
@@ -505,6 +549,7 @@ function convertObs(obs, env) {
         locked: Boolean(it.locked),
       };
       if (placed.pendingObs) item.pendingObs = placed.pendingObs;
+      if (videoEffects.has(ref)) item.effects = videoEffects.get(ref).map((e) => ({ ...e, p: [...e.p], c: [...e.c] }));
       // OBS's "Capture audio" on a window/game capture → an App Audio strip for that app.
       if (converted.appAudio) {
         const key = `app|${converted.appAudio}`;

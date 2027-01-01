@@ -30,7 +30,9 @@ After signing in, Metrr sends `{ "op": "state", "state": { … } }` whenever som
   "program": "s1", "preview": "", "studioMode": false,
   "streaming": false, "recording": false, "bitrateKbps": 6000,
   "strips": [{ "id": "a1", "name": "Mic", "kind": "input", "muted": false, "volumeDb": 0 }],
-  "pads": [{ "id": "p1", "name": "Airhorn", "color": "#ff5c8a" }]
+  "pads": [{ "id": "p1", "name": "Airhorn", "color": "#ff5c8a" }],
+  "replayBuffer": { "on": true, "seconds": 120 },
+  "clipsFolder": "C:\\Users\\me\\Videos\\Metrr Studio\\Clips"
 }
 ```
 
@@ -56,10 +58,16 @@ toggles: leave it out to flip, or send `true` / `false`.
 | `{ "op": "stopSounds" }` | Stop every sound pad |
 | `{ "op": "bitrate", "delta": 500 }` | Change the live bitrate (or `"kbps": 8000`) |
 | `{ "op": "screenshot" }` | Save a screenshot; the answer has the file path |
-| `{ "op": "replay" }` | Save the replay buffer (the last 15 s to 5 min) as an MP4; the answer has the file path. The buffer must be running (Replay button, or "Start the replay buffer when I go live") |
+| `{ "op": "saveClip", "seconds": 30, "after": 0, "label": "", "twitchMarker": true, "twitchClip": false, "source": "api" }` | Save Clip: the last `seconds` (plus `after` seconds after the request) as a clip folder Metrr Cut picks up. Every field is optional; Settings → Output fills the rest. `source` is `deck`, `hotkey`, `app` or `api`. Answer: `{ "folder": "…", "seconds": 30, "editable": true }`, or `"ok": false` with `"Replay buffer is off…"`. The answer comes after the files are written (after `after` seconds plus a moment). |
+| `{ "op": "replay" }` | Save Clip with the settings' defaults; the answer has the clip's video file. Kept for older Stream Deck keys and scripts |
 | `{ "op": "ping" }` | Answers `{ "op": "pong" }` |
 
 Answer: `{ "op": "result", "re": <id>, "ok": true, "result": … }` or `"ok": false, "error": "…"`.
+
+### Events
+
+When a clip has finished saving (from any trigger), every signed-in client gets
+`{ "op": "clip", "clip": { "folder": "…", "label": "…", "seconds": 30, "editable": true } }`.
 
 ## Example (Node.js 22+)
 

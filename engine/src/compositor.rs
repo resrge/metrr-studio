@@ -1834,6 +1834,46 @@ mod tests {
         let p = px(&out, 32, 18);
         assert!((p[0] as i32 - p[1] as i32).abs() < 8 && p[0] > 20, "greyscale = {p:?}");
 
+        // Chroma key: keyed on red, the red item goes (black canvas shows); keyed on green, it stays.
+        let out = frame(&[fx("chromakey", &[0.1, 0.05, 0.1], &["#ff0000"])], full);
+        assert!(px(&out, 32, 18)[0] < 30, "keyed out = {:?}", px(&out, 32, 18));
+        let out = frame(&[fx("chromakey", &[0.1, 0.05, 0.1], &["#00ff00"])], full);
+        assert!(px(&out, 32, 18)[0] > 200, "kept = {:?}", px(&out, 32, 18));
+
+        // LUT: an inverting .cube turns red cyan; a missing file leaves it alone.
+        let cube = std::env::temp_dir().join("metrr_invert_test.cube");
+        let mut text = String::from("TITLE \"invert\"\nLUT_3D_SIZE 2\n");
+        for b in 0..2 {
+            for g in 0..2 {
+                for r in 0..2 {
+                    text.push_str(&format!("{} {} {}\n", 1 - r, 1 - g, 1 - b));
+                }
+            }
+        }
+        std::fs::write(&cube, text).unwrap();
+        let lut = EffectDesc { file: cube.to_string_lossy().into(), ..fx("lut", &[1.0], &[]) };
+        let out = frame(&[lut], full);
+        let p = px(&out, 32, 18);
+        assert!(p[0] < 40 && p[1] > 200 && p[2] > 200, "LUT invert = {p:?}");
+        let missing = EffectDesc { file: "/nope/missing.cube".into(), ..fx("lut", &[1.0], &[]) };
+        assert!(px(&frame(&[missing], full), 32, 18)[0] > 200);
+
+        // Background removal with no mask yet keeps the whole picture (and asks for one).
+        let out = frame(&[fx("bgremove", &[0.5, 0.1], &[])], full);
+        assert!(px(&out, 32, 18)[0] > 200, "kept until a mask arrives");
+        // With ONNX Runtime here (METRR_ORT_PATH / METRR_SEG_MODEL), the whole round trip: the
+        // small copy is read back, segmented, and the mask (no person in a red square) cuts it out.
+        if std::env::var_os("METRR_ORT_PATH").is_some() && std::env::var_os("METRR_SEG_MODEL").is_some() {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut gone = false;
+            while std::time::Instant::now() < until && !gone {
+                let out = frame(&[fx("bgremove", &[0.5, 0.1], &[])], full);
+                gone = px(&out, 32, 18)[0] < 30;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(gone, "the mask came back and removed the (person-less) picture");
+        }
+
         // A disabled effect does nothing.
         let off = EffectDesc { enabled: false, ..fx("invert", &[1.0], &[]) };
         let out = frame(&[off], full);

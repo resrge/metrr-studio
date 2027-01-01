@@ -1,5 +1,9 @@
-# Only the two endpoints are reachable; the config and shared code are not.
-<FilesMatch "^(config|config\.example|common)\.php$">
+# Only the endpoints are reachable; the config and shared code are not.
+<FilesMatch "^(config|config\.example|common|kick-events-common)\.php$">
   Require all denied
 </FilesMatch>
 Options -Indexes
+# kick-events.php needs the Authorization header, which some PHP setups (CGI / FastCGI) drop.
+<IfModule mod_setenvif.c>
+  SetEnvIf Authorization "(.+)" HTTP_AUTHORIZATION=$1
+</IfModule>

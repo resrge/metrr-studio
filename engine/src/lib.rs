@@ -20,11 +20,13 @@ use napi_derive::napi;
 
 mod audio;
 mod browser;
+mod captions;
 mod compositor;
 mod effects;
 mod effects_wgsl;
 mod engine;
 mod filters;
+mod gpus;
 mod media;
 mod motion;
 mod remux;
@@ -32,9 +34,11 @@ mod output;
 mod platform;
 pub mod preview;
 mod scene;
+mod segment;
 mod sources;
 mod text;
 mod virtualcam;
+mod vst;
 
 /// A display (monitor) that can be captured.
 #[napi(object)]
@@ -140,8 +144,15 @@ pub struct OutputOptions {
     pub tracks: Option<Vec<u32>>,
     /// Editable recording: also one audio track per mixer strip, after the mixes.
     pub stems: Option<Vec<StemTrack>>,
-    /// Editable recording: record only this source (its engine JSON), at its own size, no audio.
+    /// Editable recording: record only this source (its engine JSON), at its own size.
     pub source: Option<String>,
+    /// With `source`: the mixer strip (audio source id) whose sound goes in the file, kept even
+    /// while muted. Unset: video only.
+    pub audio_strip: Option<String>,
+    /// That strip's name, for the audio track's title.
+    pub audio_strip_name: Option<String>,
+    /// WHIP streams (an https:// url, 0.24): the bearer token the server wants, if any.
+    pub bearer: Option<String>,
     /// Use the vertical canvas (Shorts / TikTok) instead of the main one.
     pub vertical: Option<bool>,
     /// Recordings: "h264" (default), "hevc" or "av1". Streams are always H.264.
@@ -204,6 +215,8 @@ pub struct OutputStatus {
     pub start_tick: Option<f64>,
     /// A recording in parts: every file written so far.
     pub parts: Vec<String>,
+    /// The GPU its video encoder runs on, "nvenc:0" (0.24); "" for software / VideoToolbox.
+    pub device: String,
 }
 
 /// A downscaled RGBA preview of the canvas.
@@ -598,6 +611,44 @@ pub fn list_encoders() -> AsyncTask<EngineTask<Vec<EncoderInfo>>> {
     }))
 }
 
+/// One GPU that can encode (0.24): `id` ("nvenc:1") goes in an output's `encoder`.
+#[napi(object)]
+pub struct EncoderDevice {
+    pub id: String,
+    /// "nvenc", "amf" or "qsv"
+    pub kind: String,
+    pub name: String,
+    /// Windows' name for the adapter, to match `encoderLoad()`.
+    pub luid: String,
+    /// The codecs it starts: "h264", "hevc", "av1".
+    pub codecs: Vec<String>,
+}
+
+/// Every GPU encoder on this PC, one per GPU (empty on a Mac: VideoToolbox is the only one).
+#[napi(ts_return_type = "Promise<EncoderDevice[]>")]
+pub fn list_encoder_devices() -> AsyncTask<EngineTask<Vec<EncoderDevice>>> {
+    AsyncTask::new(task(|| {
+        Ok(output::list_encoder_devices()
+            .into_iter()
+            .map(|d| EncoderDevice { id: d.id, kind: d.kind.into(), name: d.name, luid: d.luid, codecs: d.codecs.into_iter().map(String::from).collect() })
+            .collect())
+    }))
+}
+
+#[napi(object)]
+pub struct EncoderLoad {
+    pub luid: String,
+    /// Video encode engine busy, 0–100.
+    pub percent: f64,
+}
+
+/// How busy each GPU's video encoder is (Windows' "Video Encode" counters, every program's encodes).
+/// The first call only starts counting; call about once a second. Empty on a Mac.
+#[napi]
+pub fn encoder_load() -> Vec<EncoderLoad> {
+    gpus::encode_load().into_iter().map(|(luid, percent)| EncoderLoad { luid, percent }).collect()
+}
+
 #[napi(ts_return_type = "Promise<void>")]
 pub fn start_output(options: OutputOptions) -> AsyncTask<EngineTask<()>> {
     AsyncTask::new(task(move || {
@@ -642,6 +693,9 @@ pub fn start_output(options: OutputOptions) -> AsyncTask<EngineTask<()>> {
                 codec: options.codec.unwrap_or_else(|| "h264".into()),
                 segment_seconds: options.segment_minutes.unwrap_or(0).min(24 * 60) * 60,
                 only_live: options.only_live.unwrap_or(false),
+                audio_strip: options.audio_strip.filter(|s| !s.is_empty() && s.len() <= 200),
+                audio_strip_name: options.audio_strip_name.map(|n| n.chars().take(80).collect()),
+                bearer: options.bearer.unwrap_or_default().trim().chars().take(4096).collect(),
                 preset: options.preset.filter(|p| matches!(p.as_str(), "p1" | "p2" | "p3" | "p4" | "p5" | "p6" | "p7")).unwrap_or_default(),
                 renditions: if is_stream {
                     options
@@ -685,6 +739,182 @@ pub fn set_preview_active(active: bool) {
 #[napi]
 pub fn set_output_bitrate(id: String, kbps: u32) -> Result<()> {
     engine::set_bitrate(id, kbps.clamp(300, 200_000)).map_err(err)
+}
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct VstPlugin {
+    pub path: String,
+    pub name: String,
+    pub vendor: String,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct VstSlotStatus {
+    pub id: String,
+    pub name: String,
+    pub ready: bool,
+    pub has_editor: bool,
+    pub latency: u32,
+    pub error: Option<String>,
+    /// Its settings changed in its window since last asked: save its state.
+    pub dirty: bool,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct VstParam {
+    pub id: u32,
+    pub name: String,
+    /// 0..1.
+    pub value: f64,
+    /// As the plugin shows it.
+    pub display: String,
+    /// 0 continuous; n: n + 1 values.
+    pub steps: i32,
+}
+
+/// VST3 plugins in the standard folders (and `extra`), found without loading any.
+#[napi]
+pub fn list_vst_plugins(extra: Option<Vec<String>>) -> Vec<VstPlugin> {
+    let mut dirs = vst::folders();
+    dirs.extend(extra.unwrap_or_default().into_iter().map(std::path::PathBuf::from));
+    vst::scan(&dirs).into_iter().map(|f| VstPlugin { path: f.path, name: f.name, vendor: f.vendor }).collect()
+}
+
+/// How each loaded plugin is doing.
+#[napi]
+pub fn vst_status() -> Vec<VstSlotStatus> {
+    vst::status().into_iter().map(|s| VstSlotStatus { id: s.id, name: s.name, ready: s.ready, has_editor: s.has_editor, latency: s.latency, error: s.error, dirty: s.dirty }).collect()
+}
+
+/// A plugin's state (base64) to save with the scenes.
+#[napi(ts_return_type = "Promise<string>")]
+pub fn vst_state(id: String) -> AsyncTask<EngineTask<String>> {
+    AsyncTask::new(task(move || vst::state(&id)))
+}
+
+/// Open a plugin's own window.
+#[napi(ts_return_type = "Promise<void>")]
+pub fn vst_open_editor(id: String) -> AsyncTask<EngineTask<()>> {
+    AsyncTask::new(task(move || vst::open_editor(&id)))
+}
+
+/// A plugin's parameters (for plugins without a window of their own).
+#[napi(ts_return_type = "Promise<VstParam[]>")]
+pub fn vst_params(id: String) -> AsyncTask<EngineTask<Vec<VstParam>>> {
+    AsyncTask::new(task(move || Ok(vst::params(&id)?.into_iter().map(|p| VstParam { id: p.id, name: p.name, value: p.value, display: p.display, steps: p.steps }).collect())))
+}
+
+#[napi(ts_return_type = "Promise<void>")]
+pub fn vst_set_param(id: String, param: u32, value: f64) -> AsyncTask<EngineTask<()>> {
+    AsyncTask::new(task(move || vst::set_param(&id, param, value)))
+}
+
+/// The plugin helper's whole run (called by app/vst-helper.js in its own process).
+#[napi]
+pub fn vst_host_main() -> Result<()> {
+    vst::host_main().map_err(err)
+}
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct CaptionsOptions {
+    pub on: bool,
+    /// The mixer strip (audio source id) to listen to.
+    pub strip: String,
+    /// The speech model's folder.
+    pub model_dir: String,
+    /// Put them in the stream's video (CEA-608) too.
+    pub to_stream: Option<bool>,
+    /// Words to show as ***.
+    pub hidden: Option<Vec<String>>,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct CaptionLine {
+    pub text: String,
+    /// When it started and ended, ms since 1970.
+    pub start_ms: f64,
+    pub end_ms: f64,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct CaptionsState {
+    /// The newest lines (the line being heard last).
+    pub text: String,
+    pub error: Option<String>,
+}
+
+/// Live captions (0.23): start, change or stop.
+#[napi]
+pub fn set_captions(options: CaptionsOptions) {
+    engine::set_captions(captions::Config {
+        on: options.on,
+        strip: options.strip,
+        model_dir: options.model_dir,
+        to_stream: options.to_stream.unwrap_or(true),
+        hidden: options.hidden.unwrap_or_default().into_iter().take(200).collect(),
+    });
+}
+
+/// Finished caption lines since `since_ms` (ms since 1970), for a recording's .srt.
+#[napi]
+pub fn caption_lines(since_ms: f64) -> Vec<CaptionLine> {
+    captions::lines_since(since_ms).into_iter().map(|l| CaptionLine { text: l.text, start_ms: l.start_ms, end_ms: l.end_ms }).collect()
+}
+
+/// What captions show now, and any problem.
+#[napi]
+pub fn captions_state(lines: u32) -> CaptionsState {
+    CaptionsState { text: captions::text(lines.clamp(1, 10) as usize).1, error: captions::error() }
+}
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct ClipItem {
+    /// A replay buffer's output id ("replay", "replay-iso:0"…).
+    pub id: String,
+    /// Where to write it (.mp4, or .mkv).
+    pub path: String,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct ClipFileResult {
+    pub id: String,
+    pub path: String,
+    /// The render tick of the file's first frame.
+    pub first_tick: f64,
+    pub frames: f64,
+    pub error: Option<String>,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct ClipResult {
+    /// The moments asked for, as render ticks (the files start a little earlier, on a keyframe).
+    pub from_tick: f64,
+    pub to_tick: f64,
+    pub fps: u32,
+    pub files: Vec<ClipFileResult>,
+}
+
+/// Save Clip: write the last `seconds` of several replay buffers over the same moments.
+#[napi(ts_return_type = "Promise<ClipResult>")]
+pub fn save_clip(items: Vec<ClipItem>, seconds: f64) -> AsyncTask<EngineTask<ClipResult>> {
+    AsyncTask::new(task(move || {
+        let c = engine::save_clip(items.into_iter().map(|i| (i.id, i.path)).collect(), seconds.clamp(1.0, 600.0))?;
+        Ok(ClipResult {
+            from_tick: c.from_tick as f64,
+            to_tick: c.to_tick as f64,
+            fps: c.fps,
+            files: c.files.into_iter().map(|f| ClipFileResult { id: f.id, path: f.path, first_tick: f.first_tick as f64, frames: f.frames as f64, error: f.error }).collect(),
+        })
+    }))
 }
 
 /// Write the replay buffer (output `id`, e.g. "replay") to an MP4 at `path`; resolves with the path.
@@ -731,6 +961,7 @@ pub fn get_status() -> EngineStatus {
                 reconnects: o.stats.reconnects,
                 error: o.stats.error,
                 track_kbps: o.stats.track_kbps,
+                device: o.stats.device,
                 start_tick: o.start_tick.map(|t| t as f64),
                 parts: o.stats.parts,
             })

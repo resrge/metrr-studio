@@ -89,6 +89,11 @@ const EB = require('../app/enhanced-broadcasting');
   assert.deepEqual(EB.encodingGpus(both, '', 'auto').map((g) => g.model), ['NVIDIA GeForce RTX 5070']);
   assert.deepEqual(EB.encodingGpus(both, '', 'amf').map((g) => g.model), ['AMD Radeon(TM) Graphics']);
   assert.deepEqual(EB.encodingGpus([], '', 'auto'), []);
+  // 0.24: an encoder on one GPU ("nvenc:1" = the second NVIDIA GPU)
+  const twoNv = [...both, { model: 'NVIDIA GeForce RTX 3050', vendor_id: 0x10de, dedicated_video_memory: 8 * 1024 ** 3 }];
+  assert.deepEqual(EB.encodingGpus(twoNv, '', 'nvenc:1').map((g) => g.model), ['NVIDIA GeForce RTX 3050']);
+  assert.deepEqual(EB.encodingGpus(twoNv, '', 'nvenc:0').map((g) => g.model), ['NVIDIA GeForce RTX 5070']);
+  assert.deepEqual(EB.encodingGpus(both, '', 'nvenc:3').map((g) => g.model), ['NVIDIA GeForce RTX 5070']);
   const mixed = EB.planFrom(
     {
       status: { result: 'success' },

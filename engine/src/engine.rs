@@ -76,6 +76,12 @@ pub struct OutputRequest {
     pub preset: String,
     /// A source on its own: only record while it's on the program (its scene is live).
     pub only_live: bool,
+    /// A source on its own: the mixer strip whose sound goes in its file (kept while muted).
+    pub audio_strip: Option<String>,
+    /// That strip's name, for the file's audio track.
+    pub audio_strip_name: Option<String>,
+    /// WHIP streams (0.24): the server's bearer token.
+    pub bearer: String,
 }
 
 /// Smallest "biggest size" a source is recorded at on its own (it keeps its shape; a bigger
@@ -107,10 +113,12 @@ enum Command {
     StartOutput { id: String, request: OutputRequest, reply: Reply<()> },
     StopOutput { id: String, reply: Reply<Option<String>> },
     SaveReplay { id: String, path: String, reply: Reply<String> },
+    SaveClip { items: Vec<(String, String)>, seconds: f64, reply: Reply<ClipSaved> },
     SetBitrate { id: String, kbps: u32 },
     Screenshot { path: String, reply: Reply<String> },
     /// The window is minimized / hidden: skip the preview (render, readback and copy) until shown.
     SetPreviewActive(bool),
+    SetCaptions(crate::captions::Config),
     Shutdown { reply: Reply<Option<String>> },
 }
 
@@ -228,6 +236,13 @@ fn retire(sources: Vec<Source>) {
     }
 }
 
+/// Live captions on / off / changed (0.23).
+pub fn set_captions(config: crate::captions::Config) {
+    if let Some(handle) = lock(engine()).as_ref() {
+        let _ = handle.tx.send(Command::SetCaptions(config));
+    }
+}
+
 pub fn set_preview_active(active: bool) {
     if let Some(handle) = lock(engine()).as_ref() {
         let _ = handle.tx.send(Command::SetPreviewActive(active));
@@ -241,6 +256,31 @@ pub fn screenshot(path: String) -> Result<String, String> {
 /// Write the replay buffer `id` to `path` (an MP4).
 pub fn save_replay(id: String, path: String) -> Result<String, String> {
     send(|reply| Command::SaveReplay { id, path, reply })
+}
+
+/// One file of a saved clip.
+#[derive(Clone, Debug, Default)]
+pub struct ClipFile {
+    pub id: String,
+    pub path: String,
+    pub first_tick: u64,
+    pub frames: u64,
+    pub error: Option<String>,
+}
+
+/// Save Clip: every replay buffer written over the same render ticks.
+#[derive(Clone, Debug, Default)]
+pub struct ClipSaved {
+    pub from_tick: u64,
+    pub to_tick: u64,
+    pub fps: u32,
+    pub files: Vec<ClipFile>,
+}
+
+/// Save Clip: write the last `seconds` of each replay buffer (output id, path) over the same
+/// moments, so the program and the separate sources line up.
+pub fn save_clip(items: Vec<(String, String)>, seconds: f64) -> Result<ClipSaved, String> {
+    send(|reply| Command::SaveClip { items, seconds, reply })
 }
 
 pub fn stop() -> Result<Option<String>, String> {
@@ -493,7 +533,12 @@ fn open_output(id: &str, request: OutputRequest, path: Option<String>, iso: Opti
         },
         audio_bitrate_kbps: request.audio_bitrate_kbps,
         tracks: if iso.is_some() { Vec::new() } else { request.tracks },
-        stems: if iso.is_some() { Vec::new() } else { request.stems },
+        // A source on its own: just its own sound, if it has some (one strip, kept while muted).
+        stems: match (&iso, &request.audio_strip) {
+            (Some(_), Some(strip)) => vec![(format!("{strip}{}", crate::audio::UNMUTED), request.audio_strip_name.clone().unwrap_or_else(|| strip.clone()))],
+            (Some(_), None) => Vec::new(),
+            (None, _) => request.stems,
+        },
         codec: request.codec,
         segment_seconds: request.segment_seconds,
         renditions: if iso.is_some() || vertical { Vec::new() } else { request.renditions.clone() },
@@ -504,6 +549,7 @@ fn open_output(id: &str, request: OutputRequest, path: Option<String>, iso: Opti
         b_frames: iso.as_ref().map(|_| 0),
         preset: if iso.is_some() { "p2".into() } else { request.preset.clone() },
         profile: String::new(),
+        bearer: request.bearer.clone(),
     };
     let (audio_tx, audio_rx) = mpsc::channel();
     let stems_rx = if config.stems.is_empty() {
@@ -595,6 +641,9 @@ fn render_thread(
     let mut stat_busy = Duration::ZERO;
     let mut stat_since = Instant::now();
     let mut last_error: Option<String> = None;
+    let mut seg_error_told = false;
+    let mut captions = crate::captions::Runner::new();
+    let (mut captions_strip, mut captions_model) = (String::new(), String::new());
 
     'frames: loop {
         // --- Commands -------------------------------------------------------------------------
@@ -621,13 +670,16 @@ fn render_thread(
                     // A source on its own that isn't running yet (its scene isn't up, or it turns off
                     // when hidden): it starts recording the moment the source starts.
                     if let Some(desc) = &request.source {
-                        if iso_size(&sources, desc, canvas_width, canvas_height).is_none() {
+                        let (cw, ch) = if matches!(request.target, Target::Replay { .. }) { (0, 0) } else { (canvas_width, canvas_height) };
+                        if iso_size(&sources, desc, cw, ch).is_none() {
                             waiting_isos.push((id, request, path));
                             let _ = reply.send(Ok(()));
                             continue;
                         }
                     }
-                    let iso = request.source.as_ref().and_then(|d| iso_size(&sources, d, canvas_width, canvas_height));
+                    // In the replay buffer a source on its own is at most 1080p (it keeps minutes of it).
+                    let (cw, ch) = if matches!(request.target, Target::Replay { .. }) { (0, 0) } else { (canvas_width, canvas_height) };
+                    let iso = request.source.as_ref().and_then(|d| iso_size(&sources, d, cw, ch));
                     ended.retain(|o| o.id != id);
                     // Dual Format needs the vertical canvas drawn too.
                     let dual = iso.is_none() && !request.vertical && request.renditions.iter().any(|r| r.canvas == 1);
@@ -674,7 +726,53 @@ fn render_thread(
                         let _ = reply.send(Err("The replay buffer isn't running".into()));
                     }
                 },
+                Command::SaveClip { items, seconds, reply } => {
+                    // The newest frame the outputs have is the previous tick's (readback is pipelined).
+                    let to = tick.saturating_sub(1);
+                    let from = to.saturating_sub((seconds.max(0.0) * f64::from(fps)).round() as u64);
+                    let mut waits = Vec::new();
+                    for (id, path) in items {
+                        let (tx, rx) = mpsc::channel();
+                        match outputs.get(&id) {
+                            Some(r) => r.output.save_window(path.clone(), crate::output::ReplayWindow::Ticks(from, to), tx),
+                            None => {
+                                let _ = tx.send(Err("isn't running".into()));
+                            }
+                        }
+                        waits.push((id, path, rx));
+                    }
+                    // The output threads write the files; the render loop carries on.
+                    std::thread::spawn(move || {
+                        let files = waits
+                            .into_iter()
+                            .map(|(id, path, rx)| match rx.recv_timeout(Duration::from_secs(180)) {
+                                Ok(Ok(f)) => ClipFile { id, path: f.path, first_tick: f.first_tick, frames: f.frames, error: None },
+                                Ok(Err(e)) => ClipFile { id, path, error: Some(e), ..Default::default() },
+                                Err(_) => ClipFile { id, path, error: Some("Saving took too long".into()), ..Default::default() },
+                            })
+                            .collect();
+                        let _ = reply.send(Ok(ClipSaved { from_tick: from, to_tick: to, fps, files }));
+                    });
+                }
                 Command::SetPreviewActive(on) => preview_active = on,
+                Command::SetCaptions(cfg) => {
+                    // A (re)start gets its own subscription to the strips' audio.
+                    let starts = cfg.on && (!captions.running() || cfg.strip != captions_strip || cfg.model_dir != captions_model);
+                    if starts || !cfg.on {
+                        mixer.remove_sink("captions");
+                    }
+                    let audio = if starts {
+                        let (tx, rx) = mpsc::channel();
+                        let (stx, srx) = mpsc::channel();
+                        mixer.add_sink_with_stems("captions", tx, stx);
+                        Some((rx, srx))
+                    } else {
+                        None
+                    };
+                    captions_strip = cfg.strip.clone();
+                    captions_model = cfg.model_dir.clone();
+                    captions.set(cfg, audio);
+                }
                 Command::Shutdown { reply } => {
                     // Finish every output properly (an unfinished MP4 won't play).
                     let mut result = Ok(None);
@@ -954,7 +1052,8 @@ fn render_thread(
         if !waiting_isos.is_empty() {
             let mut i = 0;
             while i < waiting_isos.len() {
-                let size = waiting_isos[i].1.source.as_ref().and_then(|d| iso_size(&sources, d, canvas_width, canvas_height));
+                let (cw, ch) = if matches!(waiting_isos[i].1.target, Target::Replay { .. }) { (0, 0) } else { (canvas_width, canvas_height) };
+                let size = waiting_isos[i].1.source.as_ref().and_then(|d| iso_size(&sources, d, cw, ch));
                 if size.is_some() {
                     let (id, request, path) = waiting_isos.remove(i);
                     let running = open_output(&id, request, path, size, (canvas_width, canvas_height, fps), (0, 0), &mixer);
@@ -996,6 +1095,13 @@ fn render_thread(
 
         // A recording that failed (disk full, bad folder) ends by itself: report it and clean up.
         let failed: Vec<String> = outputs.iter().filter(|(_, r)| r.output.has_ended()).map(|(id, _)| id.clone()).collect();
+        // Background removal that can't run (no ONNX Runtime, no model): said once.
+        if !seg_error_told {
+            if let Some(e) = crate::segment::error() {
+                last_error = Some(e);
+                seg_error_told = true;
+            }
+        }
         for id in failed {
             if let Some(r) = outputs.remove(&id) {
                 mixer.remove_sink(&id);

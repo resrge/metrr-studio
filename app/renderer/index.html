@@ -93,7 +93,7 @@
       <div class="dock-head">
         <span>Scenes</span>
         <div class="dock-tools">
-          <button class="icon-btn" id="obsImportBtn" title="Import scenes from OBS (or an OBS overlay pack)">
+          <button class="icon-btn" id="obsImportBtn" title="Import scenes from OBS or Streamlabs (or an overlay pack)">
             <svg viewBox="0 0 16 16"><path d="M8 2v8M4.5 6.5 8 10l3.5-3.5M3 13h10"/></svg>
           </button>
           <button class="icon-btn" id="sceneAdd" title="Add scene">
@@ -173,6 +173,7 @@
               <div class="menu-group">Other</div>
               <button data-add="browser">Browser (alerts, widgets, web pages)</button>
               <button data-add="text">Text</button>
+              <button data-add="captions">Live captions</button>
               <button data-add="color">Color</button>
               <button data-add="gradient">Gradient</button>
               <button data-add="noise">Noise</button>
@@ -200,6 +201,7 @@
         <div class="prop-grid">
           <label class="field wide"><span>Name</span><input id="pName" type="text" spellcheck="false" /></label>
           <label class="field check wide" data-for="camera display window game media" title="Editable recording (Settings → Output): this source is also saved as its own video, so in Cutline it gets its own layer"><span>&nbsp;</span><span class="check-row"><input id="pRecordOwn" type="checkbox" /> Record on its own <span class="muted-hint" id="pRecordOwnHint"></span></span></label>
+          <label class="field wide" id="pIsoAudioRow" data-for="camera display window game media" title="The sound saved in this source's own file (sources folder), so it plays with sound by itself. Kept even while the strip is muted. The main recording still has every strip on its own track."><span>Sound in its own file</span><select id="pIsoAudio"></select></label>
 
           <label class="field wide" data-for="display"><span>Display</span><select id="pDisplay"></select></label>
 
@@ -395,6 +397,7 @@
 
           <!-- Text -->
           <label class="field full" data-for="text"><span>Text</span><textarea id="pText" rows="3" spellcheck="false"></textarea></label>
+          <label class="field" data-for="text" id="pCapLinesRow" hidden><span>Caption lines</span><select id="pCapLines"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option></select></label>
           <div class="field full" data-for="text"><span>Or read from a file (updates live)</span>
             <div class="path-row">
               <button class="path" id="pTextFile"></button>
@@ -535,8 +538,8 @@
       <div class="ctl-grid">
         <button class="btn" id="shotBtn">Screenshot</button>
         <div class="replay-ctl" id="replayCtl">
-          <button class="btn toggle-btn" id="replayToggle" title="Keep the last seconds in memory, ready to save">Replay</button>
-          <button class="btn primary" id="replaySave" title="Save the replay" hidden>Save</button>
+          <button class="btn toggle-btn" id="replayToggle" title="Keep the last minutes on disk, ready to save as a clip">Replay</button>
+          <button class="btn primary" id="replaySave" title="Save Clip: the last seconds as a clip folder Metrr Cut picks up" hidden>Save clip</button>
         </div>
         <button class="btn toggle-btn" id="vcamToggle" title="Virtual camera: show the program as &quot;Metrr Virtual Camera&quot; in Zoom, Discord, Teams and browsers (Windows 11)">VirtualCam</button>
         <button class="btn toggle-btn" id="verticalToggle" title="A second, upright canvas for Shorts / TikTok / Reels, made from the same scenes">Vertical</button>
@@ -577,7 +580,7 @@
   <!-- Settings dialog -->
   <div class="modal-backdrop" id="obsModal" hidden>
     <div class="modal obs-modal" role="dialog" aria-labelledby="obsTitle">
-      <div class="modal-head" id="obsTitle"><span>Import from OBS</span></div>
+      <div class="modal-head" id="obsTitle"><span>Import from OBS or Streamlabs</span></div>
       <div class="modal-body" id="obsPick">
         <div class="field"><span>Scene collection</span>
           <ul class="obs-list" id="obsList"></ul>
@@ -595,7 +598,7 @@
         </div>
         <label class="check-row" title="Scenes that only appear inside other scenes become bundles you can edit from any scene"><input type="checkbox" id="obsBundles" checked /> Turn nested scenes (like “Overlays”) into bundles</label>
         <label class="check-row"><input type="checkbox" id="obsAudio" checked /> Bring in audio devices, volumes, tracks and filters</label>
-        <label class="check-row"><input type="checkbox" id="obsTransition" checked /> Use the OBS transition</label>
+        <label class="check-row"><input type="checkbox" id="obsTransition" checked /> Use its transition</label>
       </div>
       <div class="modal-body obs-report" id="obsReport" hidden></div>
       <div class="modal-foot">
@@ -718,6 +721,18 @@
           <div class="fparams" id="fLimitParams">
             <div class="fhead"><span>Ceiling</span><span class="fval" id="fLimitVal"></span></div>
             <input type="range" id="fLimitCeil" min="-12" max="0" step="0.5" />
+          </div>
+        </div>
+
+        <div class="fgroup" id="fVstSection">
+          <div class="fcheck"><span><span class="ftitle">VST3 plugins</span><span class="fhint">Your own effects, after Metrr's (each runs in its own helper, so a crashing plugin can't take the stream down)</span></span></div>
+          <div class="fparams">
+            <div class="vst-list" id="fVstList"></div>
+            <div class="vst-add">
+              <select id="fVstPick"><option value="">Add a plugin…</option></select>
+              <button class="btn small" id="fVstRescan" title="Look for plugins again">Rescan</button>
+              <button class="btn small" id="fVstFolder" title="Plugins somewhere other than the standard VST3 folder">Add folder…</button>
+            </div>
           </div>
         </div>
 
@@ -886,7 +901,7 @@
             <option value="twitch">Twitch</option>
             <option value="youtube">YouTube</option>
             <option value="kick">Kick</option>
-            <option value="custom">Custom RTMP / RTMPS server</option>
+            <option value="custom">Custom server (RTMP, SRT or WHIP)</option>
           </select>
         </label>
         <label class="field" id="sServerField"><span id="sServerLabel">Server</span>
@@ -998,30 +1013,77 @@
           <button class="btn small" id="sRemux" title="Copies MKV recordings into MP4 files without re-encoding: takes seconds, loses nothing, and keeps the MKV">Turn MKV recordings into MP4…</button>
         </div>
         <div class="field-hint" id="sRemuxStatus"></div>
-        <div class="settings-subhead">Replay buffer</div>
+        <div class="settings-subhead">Replay buffer and Save Clip</div>
         <div class="field-row">
           <label class="field"><span>Keep the last</span>
             <select id="sReplaySeconds">
-              <option value="15">15 seconds</option>
               <option value="30">30 seconds</option>
               <option value="60">1 minute</option>
               <option value="120">2 minutes</option>
+              <option value="180">3 minutes</option>
+              <option value="240">4 minutes</option>
               <option value="300">5 minutes</option>
             </select>
           </label>
-          <label class="field"><span>Save replay hotkey</span>
+          <label class="field"><span>Quality</span>
+            <select id="sReplayQuality" title="The buffer is its own encode, on the recording encoder (Settings → Output)">
+              <option value="high">Recording quality</option>
+              <option value="stream">Stream bitrate (smaller)</option>
+            </select>
+          </label>
+        </div>
+        <div class="field-row">
+          <label class="field"><span>Save Clip keeps</span>
+            <select id="sClipSeconds">
+              <option value="15">The last 15 seconds</option>
+              <option value="30">The last 30 seconds</option>
+              <option value="60">The last minute</option>
+              <option value="120">The last 2 minutes</option>
+              <option value="300">The last 5 minutes</option>
+            </select>
+          </label>
+          <label class="field"><span>And after the press</span>
+            <select id="sClipAfter">
+              <option value="0">Nothing</option>
+              <option value="5">5 seconds</option>
+              <option value="10">10 seconds</option>
+              <option value="15">15 seconds</option>
+              <option value="30">30 seconds</option>
+            </select>
+          </label>
+          <label class="field"><span>Save Clip hotkey</span>
             <input type="text" id="sReplayKey" readonly placeholder="Click, then press keys" />
           </label>
         </div>
         <label class="field check"><span>&nbsp;</span><span class="check-row"><input type="checkbox" id="sReplayAuto" /> Start the replay buffer when I go live</span></label>
-        <label class="field check"><span>&nbsp;</span><span class="check-row"><input type="checkbox" id="sReplayCutline" /> Open saved replays in Cutline</span></label>
-        <div class="field"><span>Cutline</span>
+        <label class="field check" title="Twitch only takes markers while you're live"><span>&nbsp;</span><span class="check-row"><input type="checkbox" id="sClipMarker" /> Also add a Twitch stream marker</span></label>
+        <label class="field check" title="Twitch decides the clip's length. Needs a Twitch sign-in from Metrr 0.23 or later"><span>&nbsp;</span><span class="check-row"><input type="checkbox" id="sClipTwitch" /> Also make a Twitch clip</span></label>
+        <label class="field check" title="With Editable recording on, each source ticked Record on its own is kept in the buffer too (at most 1080p), so clips are editable in Metrr Cut"><span>&nbsp;</span><span class="check-row"><input type="checkbox" id="sReplayIsosRec" /> Separate sources in the buffer only while recording</span></label>
+        <label class="field check"><span>&nbsp;</span><span class="check-row"><input type="checkbox" id="sReplayCutline" /> Open saved clips in Metrr Cut</span></label>
+        <div class="field"><span>Clips folder</span>
+          <div class="path-row">
+            <span class="path" id="sClipsFolder"></span>
+            <button class="btn small" id="sClipsChange">Change…</button>
+            <button class="btn small" id="sClipsShow">Show</button>
+          </div>
+        </div>
+        <div class="field"><span>Metrr Cut</span>
           <div class="path-row">
             <span class="path" id="sCutlinePath">Found automatically</span>
             <button class="btn small" id="sCutlineChange">Choose…</button>
           </div>
         </div>
-        <div class="field-hint">Replays are saved as MP4 in the Replays folder, using the recording codec and quality. Save one with the hotkey, the Replay button, a Stream Deck key, or the remote API (<code>{"op":"replay"}</code>).</div>
+        <div class="settings-subhead">Live captions</div>
+        <label class="field check"><span>&nbsp;</span><span class="check-row"><input type="checkbox" id="sCapOn" /> Turn speech into captions (English), worked out on this PC</span></label>
+        <div class="field-row">
+          <label class="field"><span>Listen to</span><select id="sCapStrip"><option value="">The first microphone</option></select></label>
+          <label class="field"><span>Hide these words (shown as ***)</span><input type="text" id="sCapHidden" placeholder="comma, separated" /></label>
+        </div>
+        <label class="field check"><span>&nbsp;</span><span class="check-row"><input type="checkbox" id="sCapStream" /> Send them to viewers as closed captions (Twitch and YouTube show them behind CC)</span></label>
+        <label class="field check"><span>&nbsp;</span><span class="check-row"><input type="checkbox" id="sCapSrt" /> Save a captions file (.srt) next to each recording</span></label>
+        <div class="field-hint" id="sCapStatus"></div>
+        <div class="field-hint">Add <b>Sources → + → Live captions</b> to show them on screen. A muted microphone gets no captions.</div>
+        <div class="field-hint">Each clip is a folder: the video with every mixer strip on its own track, plus each source on its own when Editable recording is on. Metrr Cut picks new clips up by itself. Save one with the hotkey, the Save clip button, a Stream Deck key, or the remote API (<code>{"op":"saveClip"}</code>).</div>
       </div>
 
       <div class="modal-body" data-panel="video" hidden>
@@ -1048,7 +1110,7 @@
           <button class="btn small" id="bSnapNow">Save a snapshot now</button>
           <button class="btn small" id="bExport" title="Scenes, bundles and their files in one .metrrpack file, for another PC or to share a layout">Export scenes…</button>
           <button class="btn small" id="bImport" title="Adds the pack's scenes to yours">Import pack…</button>
-          <button class="btn small" id="bObs">Import from OBS…</button>
+          <button class="btn small" id="bObs">Import from OBS or Streamlabs…</button>
           <button class="btn small" id="bOpen">Open vault folder</button>
         </div>
         <div class="field"><span>Snapshots (restoring one saves your current scenes as a snapshot first)</span>
@@ -1089,7 +1151,7 @@
           <select id="vsService">
             <option value="youtube">YouTube (Shorts feed)</option>
             <option value="tiktok">TikTok LIVE</option>
-            <option value="custom">Custom RTMP / RTMPS server</option>
+            <option value="custom">Custom server (RTMP, SRT or WHIP)</option>
           </select>
           <span class="field-hint" id="vsHint"></span>
         </label>

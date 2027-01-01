@@ -15,6 +15,19 @@ let outDir = '';
 let watcher = null;
 let timer = null;
 
+// The Subathon generator's settings (Strata 0.21+): only known keys, plain values.
+function cleanSubathon(o) {
+  if (!o || typeof o !== 'object') return null;
+  const str = (v, n) => String(v ?? '').slice(0, n);
+  return {
+    layout: ['list', 'bar', 'timer', 'rules', 'overlay'].includes(o.layout) ? o.layout : 'list',
+    theme: str(o.theme, 20), accent: /^#[0-9a-f]{6}$/i.test(o.accent || '') ? o.accent : '',
+    title: str(o.title, 60), unit: str(o.unit, 20), current: Math.max(0, Number(o.current) || 0),
+    goals: str(o.goals, 4000), timer: str(o.timer, 16), rules: str(o.rules, 2000),
+    tickDone: o.tickDone !== false, showCount: o.showCount !== false,
+  };
+}
+
 function cleanManifest(m) {
   if (!m || typeof m !== 'object' || m.source !== 'strata' || !ID.test(String(m.id)) || !FILE.test(String(m.file))) return null;
   const rev = Math.floor(Number(m.rev));
@@ -26,6 +39,7 @@ function cleanManifest(m) {
     animated: !!m.animated && /\.apng$/i.test(m.file), frames: Number(m.frames) || 1, durationMs: Number(m.durationMs) || 0,
     strataFile: typeof m.strataFile === 'string' && /\.strata$/i.test(m.strataFile) ? m.strataFile : null,
     linked: m.linked !== false, updated: String(m.updated || ''),
+    subathon: cleanSubathon(m.subathon), liveSubathon: !!m.liveSubathon,
   };
 }
 
@@ -89,4 +103,5 @@ async function strataFileFor(id) {
   } catch { return null; }
 }
 
-module.exports = { cleanManifest, listLinks, start, stop, prepare, strataFileFor };
+module.exports = {
+  cleanSubathon, cleanManifest, listLinks, start, stop, prepare, strataFileFor };

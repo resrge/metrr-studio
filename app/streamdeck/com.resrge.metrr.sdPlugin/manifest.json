@@ -197,7 +197,25 @@
     {
       "UUID": "com.resrge.metrr.replay",
       "Name": "Save Replay",
-      "Tooltip": "Save the last seconds from the replay buffer (start it with the Replay button in Metrr)",
+      "Tooltip": "Save Clip with the settings from Metrr (Settings → Output → Replay buffer)",
+      "Icon": "images/action-replay",
+      "States": [
+        {
+          "Image": "images/replay",
+          "TitleAlignment": "bottom",
+          "FontSize": "10"
+        }
+      ],
+      "DisableAutomaticStates": true,
+      "SupportedInMultiActions": true,
+      "Controllers": [
+        "Keypad"
+      ]
+    },
+    {
+      "UUID": "com.resrge.metrr.saveclip",
+      "Name": "Save Clip",
+      "Tooltip": "Save the last seconds as a clip Metrr Cut picks up: how long, after the press, a label, Twitch marker and clip",
       "Icon": "images/action-replay",
       "States": [
         {

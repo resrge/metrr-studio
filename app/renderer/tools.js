@@ -138,7 +138,11 @@ $('lockPreview')?.addEventListener('click', () => {
 // Stats panel
 // ---------------------------------------------------------------------------
 
-const stats = { open: false, timer: null, metrics: null, status: null };
+const stats = { open: false, timer: null, metrics: null, status: null, encoders: [] };
+window.studio.onEncoderLoad?.((list) => {
+  stats.encoders = list;
+  if (stats.open) renderStats();
+});
 const OUTPUT_NAMES = { stream: 'Stream', record: 'Recording', 'stream-v': 'Vertical stream', 'record-v': 'Vertical recording', replay: 'Replay buffer', virtualcam: 'Virtual camera' };
 
 /** "stream-abc123" → the destination's name from Settings → Multistream. */
@@ -181,6 +185,12 @@ function renderStats(s) {
     if (m.diskFreeGB !== null && m.diskFreeGB !== undefined) cells.push(statCell('Free disk', `${m.diskFreeGB.toFixed(1)} GB`, m.diskFreeGB < 10));
   }
   if (s?.adapter) cells.push(`<div class="stat-cell wide"><span>GPU</span><b>${escapeHtml(s.adapter)}${s.backend ? ` · ${escapeHtml(s.backend)}` : ''}</b></div>`);
+  // Each GPU's video encoder (0.24): Windows' own reading, every program's encodes included.
+  for (const d of stats.encoders || []) {
+    const using = d.outputs.map((id) => OUTPUT_NAMES[id] || destinationName(id) || id);
+    const value = `${d.percent}%${using.length ? ` · ${using.length > 3 ? `${using.slice(0, 3).join(', ')} +${using.length - 3}` : using.join(', ')}` : ''}`;
+    cells.push(`<div class="stat-cell wide${d.percent >= 90 ? ' warn' : ''}"><span>Video encode · ${escapeHtml(d.name)}</span><b>${escapeHtml(value)}</b></div>`);
+  }
   grid.innerHTML = cells.join('') || '<div class="stat-empty">Waiting for the engine…</div>';
 
   const list = (s?.outputs || []).filter((o) => o.state && o.state !== 'stopped');
@@ -193,7 +203,7 @@ function renderStats(s) {
             <div class="stat-out-head"><b>${escapeHtml(OUTPUT_NAMES[o.id] || destinationName(o.id) || o.id)}</b><span class="stat-state ${escapeHtml(o.state)}">${escapeHtml(o.state)}</span></div>
             <div class="stat-out-row">
               <span>${fmtDuration(o.seconds)}</span>
-              <span>${o.id.startsWith('replay') ? `${(o.kbps || 0).toFixed(1)} MB in memory` : `${Math.round(o.kbps || 0).toLocaleString()} kb/s`}</span>
+              <span>${o.id.startsWith('replay') ? `${(o.kbps || 0).toFixed(1)} MB buffered` : `${Math.round(o.kbps || 0).toLocaleString()} kb/s`}</span>
               <span class="${o.dropped ? 'warn' : ''}">${(o.dropped || 0).toLocaleString()} dropped (${pct.toFixed(1)}%)</span>
               ${o.reconnects ? `<span class="warn">${o.reconnects} reconnect${o.reconnects === 1 ? '' : 's'}</span>` : ''}
               ${o.encoder ? `<span>${escapeHtml(o.encoder)}</span>` : ''}

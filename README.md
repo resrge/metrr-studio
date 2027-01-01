@@ -13,12 +13,30 @@ Electron UI ──collection JSON──▶ Rust engine
                                        record: same encoders, multitrack AAC → MP4 / MKV
 ```
 
-## 0.22.1: Dual Format streams that stay connected
+## 0.24.0: clips, captions, plugins, keying, encoders by name, Kick alerts, SRT and WHIP
 
-- Every Enhanced Broadcasting track is made on the stream's encoder, and Twitch is told only about the GPU that encodes (a Ryzen's built-in graphics no longer get a track).
-- A late track holds the stream up half a second at most (it was up to 10 s, long enough for Twitch to hang up).
-- If Twitch still keeps closing the stream, Metrr goes on without the vertical tracks, then without Enhanced Broadcasting, and says so.
-- The log records why each disconnect happened and each track's bitrate.
+- **Save Clip**: the last 30 s from the replay buffer, program plus every separate source, in a folder Metrr Cut opens as a project; optional Twitch marker or clip at the press.
+- **Sound in the separate source files**: a source on its own can carry a mixer strip's sound (game audio with the Elgato, your mic with the camera), even while the strip is muted.
+- **Live captions**: on-device speech to text, as a source, as closed captions on Twitch and as an .srt with recordings.
+- **Chroma key, background removal and LUT** source effects.
+- **VST3 plugins** on mixer strips, each in its own helper process ([docs/vst3.md](docs/vst3.md)).
+- **Streamlabs Desktop** scene collections import.
+- **Encoder device per output**: each GPU by name in Settings → Output (`nvenc:1` = the second NVIDIA GPU), and each GPU's video-encode load in the stats panel.
+- **The stream comes first**: when the stream drops frames because the encoder it shares with the replay buffer is flat out, the buffer's separate sources stop, then the buffer.
+- **Kick alerts**: follows, subs, gifts and Kicks through `server/metrr-auth` (Kick only sends them to a public webhook).
+- **SRT and WHIP** stream addresses (Windows).
+- **VST3 delay compensation**: strips line up with the slowest plugin.
+- **Dual Format streams that stay connected** (the fix made after 0.22.0):
+  - Every Enhanced Broadcasting track is made on the stream's encoder, and Twitch is told only about the GPU that encodes (a Ryzen's built-in graphics no longer get a track).
+  - A late track holds the stream up half a second at most (it was up to 10 s, long enough for Twitch to hang up).
+  - If Twitch still keeps closing the stream, Metrr goes on without the vertical tracks, then without Enhanced Broadcasting, and says so.
+  - The log records why each disconnect happened and each track's bitrate.
+
+## 0.23.0: Strata Live Subathon
+
+- **Strata Live Subathon** (Sources → + → Strata Live Subathon: …): design a subathon graphic in Strata 0.21 (File → Subathon Graphic: goal list, goal bar, timer card, how-it-works card or a full overlay, in five styles) and send it with File → Send to Metrr Studio → Live Subathon. Metrr draws it itself with the **live subathon timer** (subs, gifts, bits and raids add time, as set in Settings → Alerts) and your **sub, bit or follow count**: goals tick off, the next one lights up and the bar fills on its own.
+- In its properties: Start / Pause / Reset / Add minutes for the timer, which count to use (new subs this stream, total subs, bits this stream, follows, followers, or the number set in Strata) and a number to add to it (handy when a subathon runs over several streams).
+- Change the goals, layout or style in Strata and it updates on stream.
 
 ## 0.22.0: graphics from Strata, always up to date
 

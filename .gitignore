@@ -8,3 +8,4 @@ out/
 dist/
 installer/Output/
 vcam/target/
+engine/models/onnxruntime-*

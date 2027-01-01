@@ -17,6 +17,8 @@ pub struct FiltersDesc {
     pub eq: EqDesc,
     pub deesser: DeesserDesc,
     pub limiter: LimiterDesc,
+    /// VST3 plugins (0.23), after the built-in filters, in order.
+    pub vst: Vec<crate::vst::VstDesc>,
 }
 
 /// A voice EQ: low cut, warmth (low shelf), presence (mid peak) and air (high shelf).
@@ -229,6 +231,8 @@ pub struct FilterChain {
     ess_gain: f32,
     // Limiter
     lim_gain: f32,
+    /// VST3 plugins (each in its helper process).
+    vst: Vec<std::sync::Arc<crate::vst::Slot>>,
 }
 
 impl FilterChain {
@@ -248,6 +252,7 @@ impl FilterChain {
             ess_env: 0.0,
             ess_gain: 1.0,
             lim_gain: 1.0,
+            vst: Vec::new(),
         };
         c.configure(desc);
         c
@@ -273,12 +278,14 @@ impl FilterChain {
         for (f, t) in self.eq.iter_mut().zip(tuned) {
             f.retune(t);
         }
+        // The same plugin (by id) keeps running; new ones start, removed ones stop.
+        self.vst = desc.vst.iter().filter(|v| v.enabled && !v.path.is_empty() && !v.id.is_empty()).map(crate::vst::slot).collect();
         self.desc = desc;
     }
 
     pub fn is_active(&self) -> bool {
         let d = &self.desc;
-        d.gain_db != 0.0 || d.suppress || d.gate.enabled || d.compressor.enabled || d.eq.enabled || d.deesser.enabled || d.limiter.enabled
+        d.gain_db != 0.0 || d.suppress || d.gate.enabled || d.compressor.enabled || d.eq.enabled || d.deesser.enabled || d.limiter.enabled || !self.vst.is_empty()
     }
 
     /// Filter one interleaved stereo block in place.
@@ -322,6 +329,14 @@ impl FilterChain {
         if self.desc.limiter.enabled {
             self.limit(block);
         }
+        for v in &self.vst {
+            v.process(block);
+        }
+    }
+
+    /// How late its VST plugins make the sound, in frames (the ones running now).
+    pub fn latency_frames(&self) -> usize {
+        self.vst.iter().map(|v| v.latency() as usize).sum()
     }
 
     fn equalize(&mut self, block: &mut [f32]) {

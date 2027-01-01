@@ -87,6 +87,43 @@ pub struct OutputConfig {
     pub b_frames: Option<u32>,
     pub preset: String,
     pub profile: String,
+    /// WHIP streams (0.24): the bearer token the server wants ("" = none).
+    pub bearer: String,
+}
+
+/// How a stream URL is sent (0.24): RTMP(S) as FLV, SRT as MPEG-TS, an https:// address as WHIP
+/// (WebRTC, Opus audio).
+pub fn stream_container(url: &str) -> &'static str {
+    let u = url.trim_start().to_ascii_lowercase();
+    if u.starts_with("srt://") {
+        "mpegts"
+    } else if u.starts_with("https://") || u.starts_with("http://") {
+        "whip"
+    } else {
+        "flv"
+    }
+}
+
+/// Is this FFmpeg built with a muxer ("whip")?
+fn has_muxer(name: &str) -> bool {
+    let c = std::ffi::CString::new(name).unwrap_or_default();
+    unsafe { !ff::ffi::av_guess_format(c.as_ptr(), std::ptr::null(), std::ptr::null()).is_null() }
+}
+
+/// …and a network protocol it can send with ("srt")?
+fn has_output_protocol(name: &str) -> bool {
+    unsafe {
+        let mut opaque: *mut std::ffi::c_void = std::ptr::null_mut();
+        loop {
+            let p = ff::ffi::avio_enum_protocols(&mut opaque, 1);
+            if p.is_null() {
+                return false;
+            }
+            if std::ffi::CStr::from_ptr(p).to_bytes() == name.as_bytes() {
+                return true;
+            }
+        }
+    }
 }
 
 /// One video track of a multitrack stream: which canvas, scaled to what, encoded how.
@@ -190,6 +227,11 @@ fn codec_label(codec: &str) -> &'static str {
 /// quality-leaning VBR at the same average for recordings.
 fn encoder_options(id: &str, codec: &str, stream: bool, preset: &str, profile_wanted: &str) -> Dictionary<'static> {
     let mut o = Dictionary::new();
+    // Live captions ride in streams as A/53 side data: encoders that know the option put them in
+    // the video (most do by default; this makes sure). Others ignore it.
+    if stream {
+        o.set("a53cc", "1");
+    }
     // H.264 "high", HEVC "main"; AV1 encoders pick their own.
     let profile = match codec {
         "h264" if ["high", "main", "baseline"].contains(&profile_wanted) => Some(profile_wanted),
@@ -251,12 +293,59 @@ fn encoder_options(id: &str, codec: &str, stream: bool, preset: &str, profile_wa
 struct VideoEnc {
     enc: encoder::Video,
     id: &'static str,
+    /// Which GPU it runs on, "nvenc:1" (0.24); the first of its kind when none was chosen. "" for
+    /// software and VideoToolbox.
+    device: String,
     ff: &'static str,
     codec: &'static str,
     time_base: Rational,
 }
 
+/// Put a hardware encoder on the chosen GPU (0.24): FFmpeg's NVENC, AMF and QuickSync take a
+/// D3D11 device for that adapter (QuickSync one derived from it) and encode there, frames still coming
+/// from system memory. Windows only; elsewhere there's one GPU encoder (VideoToolbox) anyway.
+#[cfg(windows)]
+fn use_device(v: &mut codec::encoder::video::Video, id: &str, dev: &crate::gpus::Device) -> Result<(), String> {
+    use ffmpeg_next::ffi;
+    let index = std::ffi::CString::new(dev.adapter.to_string()).unwrap_or_default();
+    unsafe {
+        let mut d3d: *mut ffi::AVBufferRef = std::ptr::null_mut();
+        if ffi::av_hwdevice_ctx_create(&mut d3d, ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA, index.as_ptr(), std::ptr::null_mut(), 0) < 0 {
+            return Err(format!("Couldn't open {} for encoding", dev.name));
+        }
+        let mut chosen = d3d;
+        if id == "qsv" {
+            let mut qsv: *mut ffi::AVBufferRef = std::ptr::null_mut();
+            let r = ffi::av_hwdevice_ctx_create_derived(&mut qsv, ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_QSV, d3d, 0);
+            ffi::av_buffer_unref(&mut d3d);
+            if r < 0 {
+                return Err(format!("Couldn't start QuickSync on {}", dev.name));
+            }
+            chosen = qsv;
+        }
+        let ctx = v.as_mut_ptr();
+        if !(*ctx).hw_device_ctx.is_null() {
+            ffi::av_buffer_unref(&mut (*ctx).hw_device_ctx);
+        }
+        (*ctx).hw_device_ctx = chosen; // the context owns our reference now
+    }
+    Ok(())
+}
+
 fn open_video(id: &'static str, cfg: &OutputConfig, global_header: bool) -> Result<VideoEnc, String> {
+    open_video_on(id, None, cfg, global_header)
+}
+
+/// The GPU an encoder kind runs on: the chosen one, else the first of that kind (where FFmpeg puts
+/// it by default). None for software and VideoToolbox, or a GPU that isn't there.
+fn device_for(id: &str, ordinal: Option<u32>) -> Option<crate::gpus::Device> {
+    if !matches!(id, "nvenc" | "amf" | "qsv") {
+        return None;
+    }
+    crate::gpus::find(id, ordinal.unwrap_or(0))
+}
+
+fn open_video_on(id: &'static str, ordinal: Option<u32>, cfg: &OutputConfig, global_header: bool) -> Result<VideoEnc, String> {
     let codec_id: &'static str = CODECS.iter().find(|c| **c == cfg.codec()).copied().unwrap_or("h264");
     let name = ff_name(id, codec_id).ok_or("Unknown encoder")?;
     let codec = encoder::find_by_name(name).ok_or_else(|| format!("{} {} isn't included in this FFmpeg", display_name(id), codec_label(codec_id)))?;
@@ -287,27 +376,92 @@ fn open_video(id: &'static str, cfg: &OutputConfig, global_header: bool) -> Resu
     if global_header {
         v.set_flags(codec::Flags::GLOBAL_HEADER);
     }
+    let dev = device_for(id, ordinal);
+    if let (Some(n), None) = (ordinal, &dev) {
+        if matches!(id, "nvenc" | "amf" | "qsv") && !crate::gpus::devices().is_empty() {
+            return Err(format!("{} GPU {} isn't in this PC any more", display_name(id), n + 1));
+        }
+    }
+    // Only when a GPU was picked: otherwise FFmpeg's own default, exactly as before 0.24.
+    #[cfg(windows)]
+    if let (Some(_), Some(d)) = (ordinal, &dev) {
+        use_device(&mut v, id, d)?;
+    }
     let enc = v
         .open_with(encoder_options(id, codec_id, cfg.is_stream(), &cfg.preset, &cfg.profile))
         .map_err(|e| format!("{} {} couldn't start: {e}", display_name(id), codec_label(codec_id)))?;
-    Ok(VideoEnc { enc, id, ff: name, codec: codec_id, time_base: Rational::new(1, fps) })
+    Ok(VideoEnc { enc, id, device: dev.map(|d| d.id()).unwrap_or_default(), ff: name, codec: codec_id, time_base: Rational::new(1, fps) })
 }
 
 /// Open the configured encoder, or the first one that works when set to "auto".
 fn open_video_any(cfg: &OutputConfig, global_header: bool) -> Result<VideoEnc, String> {
-    let ids: Vec<&'static str> = if cfg.encoder == "auto" {
+    // "nvenc:1" = the second NVIDIA GPU (0.24).
+    let (kind, ordinal) = crate::gpus::split(&cfg.encoder);
+    let ids: Vec<&'static str> = if kind == "auto" {
         platform_encoders().map(|e| e.0).collect()
     } else {
-        VIDEO_ENCODERS.iter().map(|e| e.0).filter(|id| *id == cfg.encoder).collect()
+        VIDEO_ENCODERS.iter().map(|e| e.0).filter(|id| *id == kind).collect()
     };
     let mut last_err = format!("No {} encoder available on this PC", codec_label(cfg.codec()));
     for id in ids {
-        match open_video(id, cfg, global_header) {
+        match open_video_on(id, ordinal, cfg, global_header) {
             Ok(v) => return Ok(v),
             Err(e) => last_err = e,
         }
     }
     Err(last_err)
+}
+
+/// A GPU that can encode, and the codecs it starts (0.24).
+#[derive(Clone, Debug)]
+pub struct EncoderDevice {
+    /// "nvenc:1"
+    pub id: String,
+    pub kind: &'static str,
+    pub name: String,
+    pub luid: String,
+    pub codecs: Vec<&'static str>,
+}
+
+/// Every GPU encoder, one entry per GPU, with what each one can make (probed once).
+pub fn list_encoder_devices() -> Vec<EncoderDevice> {
+    static CACHE: OnceLock<Vec<EncoderDevice>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            init();
+            crate::gpus::devices()
+                .into_iter()
+                .map(|d| {
+                    let codecs = CODECS
+                        .into_iter()
+                        .filter(|codec| {
+                            let mut probe = probe_config();
+                            probe.codec = (*codec).into();
+                            ff_name(d.kind, codec).is_some() && open_video_on(d.kind, Some(d.ordinal), &probe, false).is_ok()
+                        })
+                        .collect();
+                    EncoderDevice { id: d.id(), kind: d.kind, name: d.name.clone(), luid: d.luid.clone(), codecs }
+                })
+                .collect()
+        })
+        .clone()
+}
+
+fn probe_config() -> OutputConfig {
+    OutputConfig {
+        target: Target::File { path: String::new(), container: "mp4".into() },
+        width: 1280,
+        height: 720,
+        fps: 30,
+        encoder: String::new(),
+        bitrate_kbps: 2500,
+        audio_bitrate_kbps: 160,
+        tracks: vec![],
+        stems: vec![],
+        codec: "h264".into(),
+        segment_seconds: 0,
+        renditions: Vec::new(), vertical_size: (0, 0), keyint_sec: 0, b_frames: None, preset: String::new(), profile: String::new(), bearer: String::new(),
+    }
 }
 
 /// Which encoders actually start on this PC, for each codec (probed once).
@@ -330,7 +484,7 @@ pub fn list_encoders() -> Vec<EncoderInfo> {
                     stems: vec![],
                     codec: codec.into(),
                     segment_seconds: 0,
-                    renditions: Vec::new(), vertical_size: (0, 0), keyint_sec: 0, b_frames: None, preset: String::new(), profile: String::new(),
+                    renditions: Vec::new(), vertical_size: (0, 0), keyint_sec: 0, b_frames: None, preset: String::new(), profile: String::new(), bearer: String::new(),
                 };
                 for (id, name) in platform_encoders() {
                     out.push(EncoderInfo { id, name, codec, available: open_video(id, &probe, false).is_ok() });
@@ -351,6 +505,52 @@ struct AudioEnc {
     pending: VecDeque<(f32, f32)>,
     frame_size: usize,
     pts: i64,
+    /// Interleaved samples (Opus) rather than one plane per channel (AAC).
+    packed: bool,
+}
+
+impl AudioEnc {
+    /// The next `frame_size` samples as a frame in the encoder's layout.
+    fn take_frame(&mut self) -> frame::Audio {
+        let n = self.frame_size;
+        let mut fr = if self.packed {
+            let mut fr = frame::Audio::new(format::Sample::F32(format::sample::Type::Packed), n, ff::ChannelLayout::STEREO);
+            let data = fr.data_mut(0);
+            for (k, (l, r)) in self.pending.drain(..n).enumerate() {
+                data[k * 8..k * 8 + 4].copy_from_slice(&l.to_ne_bytes());
+                data[k * 8 + 4..k * 8 + 8].copy_from_slice(&r.to_ne_bytes());
+            }
+            fr
+        } else {
+            let mut fr = frame::Audio::new(format::Sample::F32(format::sample::Type::Planar), n, ff::ChannelLayout::STEREO);
+            for (k, (l, r)) in self.pending.drain(..n).enumerate() {
+                fr.plane_mut::<f32>(0)[k] = l;
+                fr.plane_mut::<f32>(1)[k] = r;
+            }
+            fr
+        };
+        fr.set_rate(SAMPLE_RATE);
+        fr.set_pts(Some(self.pts));
+        self.pts += n as i64;
+        fr
+    }
+}
+
+/// Opus for WHIP (WebRTC carries no AAC): libopus, interleaved float, 20 ms frames.
+fn open_opus(track: usize, kbps: u32) -> Result<AudioEnc, String> {
+    let codec = encoder::find_by_name("libopus").ok_or("WHIP needs the Opus audio encoder, which isn't in this FFmpeg")?;
+    let mut a = codec::context::Context::new_with_codec(codec)
+        .encoder()
+        .audio()
+        .map_err(|e| e.to_string())?;
+    a.set_rate(SAMPLE_RATE as i32);
+    a.set_channel_layout(ff::ChannelLayout::STEREO);
+    a.set_format(format::Sample::F32(format::sample::Type::Packed));
+    a.set_bit_rate(kbps.clamp(64, 256) as usize * 1000);
+    a.set_time_base(Rational::new(1, SAMPLE_RATE as i32));
+    let enc = a.open_with(Dictionary::new()).map_err(|e| format!("Opus encoder couldn't start: {e}"))?;
+    let frame_size = (enc.frame_size() as usize).max(1);
+    Ok(AudioEnc { enc, track, stem: None, stream_index: 0, pending: VecDeque::new(), frame_size, pts: 0, packed: true })
 }
 
 fn open_audio(track: usize, kbps: u32, global_header: bool) -> Result<AudioEnc, String> {
@@ -369,7 +569,7 @@ fn open_audio(track: usize, kbps: u32, global_header: bool) -> Result<AudioEnc, 
     }
     let enc = a.open_with(Dictionary::new()).map_err(|e| format!("AAC encoder couldn't start: {e}"))?;
     let frame_size = (enc.frame_size() as usize).max(1);
-    Ok(AudioEnc { enc, track, stem: None, stream_index: 0, pending: VecDeque::new(), frame_size, pts: 0 })
+    Ok(AudioEnc { enc, track, stem: None, stream_index: 0, pending: VecDeque::new(), frame_size, pts: 0, packed: false })
 }
 
 /// HEVC in MP4 tagged "hvc1" (what Windows, Apple and most editors expect) rather than "hev1".
@@ -437,7 +637,11 @@ struct Worker {
 type WorkerMsg = (usize, Result<Packet, String>);
 
 /// The track thread: copy (and scale) each frame, encode it, hand the packets back.
-fn track_thread(mut enc: VideoEnc, src: (u32, u32), size: (u32, u32), index: usize, rx: mpsc::Receiver<(Arc<Nv12Frame>, i64)>, out: mpsc::Sender<WorkerMsg>) {
+/// `cc_fps`: the canvas frame rate when this track is part of a stream (live captions ride along),
+/// else 0.
+#[allow(clippy::too_many_arguments)]
+fn track_thread(mut enc: VideoEnc, src: (u32, u32), size: (u32, u32), index: usize, rx: mpsc::Receiver<(Arc<Nv12Frame>, i64)>, out: mpsc::Sender<WorkerMsg>, cc_fps: u32) {
+    let mut cc_last = u64::MAX;
     let fail = |e: String| {
         let _ = out.send((index, Err(e)));
     };
@@ -464,6 +668,7 @@ fn track_thread(mut enc: VideoEnc, src: (u32, u32), size: (u32, u32), index: usi
     let mut misfits = 0u32;
     while let Ok((f, pts)) = rx.recv() {
         let (sw, sh) = (src.0 as usize, src.1 as usize);
+        let tick = f.index;
         if f.y.len() < sw * sh || f.uv.len() < sw * sh / 2 {
             // A frame from before the canvas changed size is fine; two seconds of them means this
             // track gets nothing, and the server would wait for it. Say so (the stream reconnects).
@@ -489,6 +694,9 @@ fn track_thread(mut enc: VideoEnc, src: (u32, u32), size: (u32, u32), index: usi
             }
         }
         frame.set_pts(Some(pts));
+        if cc_fps > 0 {
+            crate::captions::attach(&mut frame, tick, cc_fps, &mut cc_last);
+        }
         if let Err(e) = enc.enc.send_frame(&frame) {
             return fail(format!("Video encoder error: {e}"));
         }
@@ -514,6 +722,9 @@ struct Session {
     bytes: u64,
     /// Bytes sent per video track (Enhanced Broadcasting: shows which track goes over its bitrate).
     track_bytes: Vec<u64>,
+    /// Streams: the canvas frame rate, for live captions in the video (0 = not a stream).
+    cc_fps: u32,
+    cc_last: u64,
     /// Enhanced Broadcasting: frames say which canvas they're from. Otherwise every frame is ours.
     multi: bool,
 }
@@ -522,11 +733,26 @@ impl Session {
     fn open(cfg: &OutputConfig) -> Result<Self, String> {
         let (dest, container) = match &cfg.target {
             Target::File { path, container } => (path.clone(), container.clone()),
-            Target::Stream { url } => (url.clone(), "flv".to_string()),
+            Target::Stream { url } => (url.clone(), stream_container(url).to_string()),
             Target::Replay { .. } | Target::VirtualCam => return Err("This output isn't written like this".into()),
         };
+        let whip = container == "whip";
+        if whip && !has_muxer("whip") {
+            return Err("WHIP isn't in this FFmpeg (it needs FFmpeg 8 with TLS); on a Mac, stream with RTMP for now".into());
+        }
+        if container == "mpegts" && !has_output_protocol("srt") {
+            return Err("SRT isn't in this FFmpeg; on a Mac, stream with RTMP for now".into());
+        }
+        // WebRTC players can't reorder frames: no B-frames over WHIP.
+        let whip_cfg;
+        let cfg = if whip {
+            whip_cfg = OutputConfig { b_frames: Some(0), renditions: Vec::new(), ..cfg.clone() };
+            &whip_cfg
+        } else {
+            cfg
+        };
         let mut opts = Dictionary::new();
-        if cfg.is_stream() {
+        if cfg.is_stream() && !whip {
             opts.set("rw_timeout", "10000000"); // 10 s: don't hang forever on a dead connection
         }
         let mut octx = format::output_as_with(&dest, &container, opts).map_err(|e| {
@@ -588,9 +814,9 @@ impl Session {
         }
 
         let mut audio = Vec::new();
-        for &track in &cfg.tracks {
-            let mut a = open_audio(track, cfg.audio_bitrate_kbps, global_header)?;
-            let mut st = octx.add_stream(encoder::find(codec::Id::AAC)).map_err(|e| e.to_string())?;
+        for &track in if whip { &cfg.tracks[..cfg.tracks.len().min(1)] } else { &cfg.tracks[..] } {
+            let mut a = if whip { open_opus(track, cfg.audio_bitrate_kbps)? } else { open_audio(track, cfg.audio_bitrate_kbps, global_header)? };
+            let mut st = octx.add_stream(encoder::find(a.enc.id())).map_err(|e| e.to_string())?;
             st.set_parameters(&a.enc);
             st.set_time_base(Rational::new(1, SAMPLE_RATE as i32));
             a.stream_index = st.index();
@@ -630,8 +856,20 @@ impl Session {
                 (*octx.as_mut_ptr()).max_interleave_delta = 500_000;
             }
         }
-        octx.write_header().map_err(|e| {
-            if cfg.is_stream() {
+        let header = if whip {
+            // The WHIP muxer connects itself; the bearer token is its option.
+            let mut o = Dictionary::new();
+            if !cfg.bearer.is_empty() {
+                o.set("authorization", &cfg.bearer);
+            }
+            octx.write_header_with(o).map(|_| ())
+        } else {
+            octx.write_header().map(|_| ())
+        };
+        header.map_err(|e| {
+            if whip {
+                format!("The WHIP server refused the stream (check the address and token): {e}")
+            } else if cfg.is_stream() {
                 format!("The server refused the stream (check the stream key): {e}")
             } else {
                 format!("Couldn't write the file: {e}")
@@ -644,7 +882,8 @@ impl Session {
             if videos.len() > 1 { format!("{n} × {} tracks", videos.len()) } else { n }
         };
         let track_bytes = vec![0; videos.len()];
-        let mut session = Self { octx, videos, workers: Vec::new(), packets: None, name, audio, first_index: None, bitrate_kbps: cfg.bitrate_kbps, bytes: 0, track_bytes,
+        let cc_fps = if cfg.is_stream() { cfg.fps } else { 0 };
+        let mut session = Self { octx, videos, workers: Vec::new(), packets: None, name, audio, first_index: None, bitrate_kbps: cfg.bitrate_kbps, bytes: 0, track_bytes, cc_fps, cc_last: u64::MAX,
             // One track from the main canvas (a stream scaled down from a bigger canvas) stays on
             // this thread, like any single-track output; several (Enhanced Broadcasting) get theirs.
             multi: cfg.renditions.len() > 1 || cfg.renditions.iter().any(|r| r.canvas == 1),
@@ -658,6 +897,7 @@ impl Session {
     /// Enhanced Broadcasting: every track onto its own thread.
     fn start_workers(&mut self) {
         let (ptx, prx) = mpsc::channel();
+        let cc_fps = self.cc_fps;
         for (i, v) in std::mem::take(&mut self.videos).into_iter().enumerate() {
             let VTrack { enc, stream, canvas, src, frame, step, .. } = v;
             let size = (frame.width(), frame.height());
@@ -667,7 +907,7 @@ impl Session {
             let out = ptx.clone();
             let handle = std::thread::Builder::new()
                 .name(format!("metrr-track-{i}"))
-                .spawn(move || track_thread(enc, src, size, i, rx, out))
+                .spawn(move || track_thread(enc, src, size, i, rx, out, cc_fps))
                 .ok();
             self.workers.push(Worker { canvas, step, stream, time_base, tx: Some(tx), handle });
         }
@@ -800,6 +1040,9 @@ impl Session {
                 sc.run(src, &mut v.frame).map_err(|e| format!("Scaling failed: {e}"))?;
             }
             v.frame.set_pts(Some((n / v.step) as i64));
+            if self.cc_fps > 0 {
+                crate::captions::attach(&mut v.frame, f.index, self.cc_fps, &mut self.cc_last);
+            }
             v.enc.enc.send_frame(&v.frame).map_err(|e| format!("Video encoder error: {e}"))?;
             self.write_packets_video(t)?;
         }
@@ -815,21 +1058,13 @@ impl Session {
         for i in 0..self.audio.len() {
             let samples: &[f32] = match &self.audio[i].stem {
                 // A strip that made no sound this block (not started, removed) is silence.
-                Some(id) => stems.and_then(|s| s.iter().find(|(sid, _)| sid == id)).map_or(&silence[..], |(_, b)| &b[..]),
+                Some(id) => stems.and_then(|s| crate::audio::stem_samples(s, id)).unwrap_or(&silence[..]),
                 None => &block[self.audio[i].track.min(TRACKS - 1)],
             };
             self.audio[i].pending.extend(samples.chunks_exact(2).map(|s| (s[0].clamp(-1.0, 1.0), s[1].clamp(-1.0, 1.0))));
             while self.audio[i].pending.len() >= self.audio[i].frame_size {
                 let a = &mut self.audio[i];
-                let n = a.frame_size;
-                let mut fr = frame::Audio::new(format::Sample::F32(format::sample::Type::Planar), n, ff::ChannelLayout::STEREO);
-                fr.set_rate(SAMPLE_RATE);
-                for (k, (l, r)) in a.pending.drain(..n).enumerate() {
-                    fr.plane_mut::<f32>(0)[k] = l;
-                    fr.plane_mut::<f32>(1)[k] = r;
-                }
-                fr.set_pts(Some(a.pts));
-                a.pts += n as i64;
+                let fr = a.take_frame();
                 a.enc.send_frame(&fr).map_err(|e| format!("Audio encoder error: {e}"))?;
                 self.write_packets_audio(i)?;
             }
@@ -877,14 +1112,13 @@ pub struct OutputStats {
     pub error: Option<String>,
     /// Several video tracks: each one's bitrate over the last second, in track order.
     pub track_kbps: Vec<f64>,
+    /// The GPU its (first) video encoder runs on, "nvenc:0" (0.24); "" for software / VideoToolbox.
+    pub device: String,
     /// The file being written now (changes when a recording starts a new part).
     pub path: Option<String>,
     /// Recordings split into parts: every part written so far, in order.
     pub parts: Vec<String>,
 }
-
-/// A request to write the replay buffer: (path, reply with the path written).
-type ReplaySave = (String, Sender<Result<String, String>>);
 
 pub struct Output {
     replay_tx: Sender<ReplaySave>,
@@ -911,7 +1145,7 @@ impl Output {
             .name("output".into())
             .spawn(move || {
                 if let Target::Replay { seconds } = c.target {
-                    run_replay(c, seconds, video_rx, audio_rx, replay_rx, p, s, st)
+                    run_replay(c, seconds, video_rx, audio_rx, stems_rx, replay_rx, p, s, st)
                 } else if c.target == Target::VirtualCam {
                     crate::virtualcam::run(c, video_rx, audio_rx, p, s, st)
                 } else {
@@ -922,9 +1156,19 @@ impl Output {
         Self { replay_tx, video_tx: Some(video_tx), pending, bitrate, stop, stats, thread }
     }
 
-    /// Replay buffer: write what's in memory to `path` (an MP4). `reply` gets the path.
+    /// Replay buffer: write its last seconds to `path` (an MP4). `reply` gets the path.
     pub fn save_replay(&self, path: String, reply: Sender<Result<String, String>>) {
-        if let Err(mpsc::SendError((_, reply))) = self.replay_tx.send((path, reply)) {
+        let (tx, rx) = mpsc::channel();
+        self.save_window(path, ReplayWindow::Last, tx);
+        std::thread::spawn(move || {
+            let r = rx.recv().unwrap_or_else(|_| Err("The replay buffer isn't running".into()));
+            let _ = reply.send(r.map(|f| f.path));
+        });
+    }
+
+    /// Replay buffer: write part of it to `path` (MP4, or MKV by extension).
+    pub fn save_window(&self, path: String, window: ReplayWindow, reply: Sender<Result<SavedFile, String>>) {
+        if let Err(mpsc::SendError((_, _, reply))) = self.replay_tx.send((path, window, reply)) {
             let _ = reply.send(Err("The replay buffer isn't running".into()));
         }
     }
@@ -1032,6 +1276,7 @@ fn run(
             let mut s = lock(&stats);
             s.state = live_state.into();
             s.encoder = session.encoder_name();
+            s.device = session.videos.first().map(|v| v.enc.device.clone()).unwrap_or_default();
             s.error = None;
         }
 
@@ -1137,13 +1382,135 @@ fn run(
 // ---------------------------------------------------------------------------------------------
 
 /// One encoded packet kept in memory. `stream`: 0 = video, 1.. = audio tracks.
-struct Kept {
+/// Replay buffer: packets live in short segment files on disk (minutes at 20+ Mbps, plus the
+/// separate sources, are too much to keep in memory), with a small index here.
+struct Entry {
     stream: usize,
-    packet: Packet,
-    /// Seconds since the buffer started (from the packet's pts).
-    at: f64,
     key: bool,
+    /// Seconds since the buffer started (from the packet's pts / dts).
+    at: f64,
+    dts_at: f64,
+    seg: u64,
+    off: u64,
+    len: u32,
+    pts: Option<i64>,
+    dts: Option<i64>,
+    dur: i64,
 }
+
+/// Seconds of packets per segment file: whole files are deleted as they age out.
+const SEGMENT_SECONDS: f64 = 10.0;
+
+struct Store {
+    dir: std::path::PathBuf,
+    /// (segment number, writer, seconds its first packet is at).
+    segs: VecDeque<(u64, std::io::BufWriter<std::fs::File>, f64)>,
+    next_seg: u64,
+    cur_len: u64,
+    entries: VecDeque<Entry>,
+    bytes: usize,
+}
+
+impl Store {
+    fn new(name: &str) -> Result<Self, String> {
+        let root = std::env::temp_dir().join("metrr-replay");
+        // Buffers left by a crash: anything older than six hours goes.
+        if let Ok(rd) = std::fs::read_dir(&root) {
+            for e in rd.flatten() {
+                let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d > Duration::from_secs(6 * 3600));
+                if old {
+                    let _ = std::fs::remove_dir_all(e.path());
+                }
+            }
+        }
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+        let dir = root.join(format!("{safe}-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't make the replay buffer's folder: {e}"))?;
+        Ok(Self { dir, segs: VecDeque::new(), next_seg: 0, cur_len: 0, entries: VecDeque::new(), bytes: 0 })
+    }
+
+    fn seg_path(&self, n: u64) -> std::path::PathBuf {
+        self.dir.join(format!("{n}.seg"))
+    }
+
+    fn push(&mut self, pkt: &Packet, stream: usize, at: f64, dts_at: f64) -> Result<(), String> {
+        use std::io::Write;
+        let roll = self.segs.back().is_none_or(|(_, _, first)| at - first >= SEGMENT_SECONDS);
+        if roll {
+            if let Some((_, w, _)) = self.segs.back_mut() {
+                let _ = w.flush();
+            }
+            let n = self.next_seg;
+            self.next_seg += 1;
+            let f = std::fs::File::create(self.seg_path(n)).map_err(|e| format!("Replay buffer: couldn't write to the disk ({e})"))?;
+            self.segs.push_back((n, std::io::BufWriter::with_capacity(1 << 20, f), at));
+            self.cur_len = 0;
+        }
+        let data = pkt.data().unwrap_or(&[]);
+        let Some((seg, w, _)) = self.segs.back_mut() else { return Ok(()) };
+        w.write_all(data).map_err(|e| format!("Replay buffer: couldn't write to the disk ({e})"))?;
+        self.entries.push_back(Entry { stream, key: pkt.is_key(), at, dts_at, seg: *seg, off: self.cur_len, len: data.len() as u32, pts: pkt.pts(), dts: pkt.dts(), dur: pkt.duration() });
+        self.cur_len += data.len() as u64;
+        self.bytes += data.len();
+        Ok(())
+    }
+
+    /// Forget what's before `at` seconds, deleting segment files nothing points into any more.
+    fn trim(&mut self, before: f64) {
+        while self.entries.front().is_some_and(|e| e.at < before) {
+            if let Some(e) = self.entries.pop_front() {
+                self.bytes = self.bytes.saturating_sub(e.len as usize);
+            }
+        }
+        let keep_from = self.entries.front().map_or(u64::MAX, |e| e.seg);
+        while self.segs.len() > 1 && self.segs.front().is_some_and(|(n, _, _)| *n < keep_from) {
+            if let Some((n, w, _)) = self.segs.pop_front() {
+                drop(w);
+                let _ = std::fs::remove_file(self.seg_path(n));
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        use std::io::Write;
+        for (_, w, _) in self.segs.iter_mut() {
+            let _ = w.flush();
+        }
+    }
+
+    fn newest_video(&self) -> Option<f64> {
+        self.entries.iter().rev().find(|e| e.stream == 0).map(|e| e.at)
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.segs.clear();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// One file of a saved replay / clip.
+#[derive(Clone, Debug, Default)]
+pub struct SavedFile {
+    pub path: String,
+    /// The render tick of its first frame (separate files line up by it).
+    pub first_tick: u64,
+    /// Video frames written.
+    pub frames: u64,
+}
+
+/// Which part of the buffer to write.
+#[derive(Clone, Copy, Debug)]
+pub enum ReplayWindow {
+    /// The last N seconds the buffer keeps.
+    Last,
+    /// From render tick to render tick (Save Clip: the same moments in every file).
+    Ticks(u64, u64),
+}
+
+type ReplaySave = (String, ReplayWindow, Sender<Result<SavedFile, String>>);
 
 #[allow(clippy::too_many_arguments)]
 fn run_replay(
@@ -1151,43 +1518,46 @@ fn run_replay(
     seconds: u32,
     video_rx: Receiver<Arc<Nv12Frame>>,
     audio_rx: Receiver<Arc<MixBlock>>,
+    stems_rx: Option<Receiver<Arc<StemBlock>>>,
     save_rx: Receiver<ReplaySave>,
     pending: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     stats: Arc<Mutex<OutputStats>>,
 ) -> Result<(), String> {
-    // MP4 wants codec headers up front.
-    let mut video = open_video_any(&cfg, true).map_err(|e| {
+    let fail = |e: String| {
         let mut s = lock(&stats);
         s.state = "error".into();
         s.error = Some(e.clone());
         e
-    })?;
+    };
+    // MP4 wants codec headers up front.
+    let mut video = open_video_any(&cfg, true).map_err(fail)?;
     let mut audio = Vec::new();
     for &track in &cfg.tracks {
-        audio.push(open_audio(track, cfg.audio_bitrate_kbps, true)?);
+        audio.push(open_audio(track, cfg.audio_bitrate_kbps, true).map_err(fail)?);
     }
+    // Every mixer strip on its own track too (clips are editable, like recordings).
+    for (id, _) in &cfg.stems {
+        let mut a = open_audio(0, cfg.audio_bitrate_kbps.max(192), true).map_err(fail)?;
+        a.stem = Some(id.clone());
+        audio.push(a);
+    }
+    let mut store = Store::new(&format!("replay-{}x{}", cfg.width, cfg.height)).map_err(fail)?;
     let mut frame = frame::Video::new(format::Pixel::NV12, cfg.width, cfg.height);
     let audio_tb = Rational::new(1, SAMPLE_RATE as i32);
+    let fps = f64::from(cfg.fps.max(1));
     let keep = f64::from(seconds.clamp(5, 600));
-    let mut kept: VecDeque<Kept> = VecDeque::new();
-    let mut bytes = 0usize;
     let mut first_index: Option<u64> = None;
     let started = Instant::now();
     {
         let mut s = lock(&stats);
         s.state = "buffering".into();
         s.encoder = format!("{} {}", display_name(video.id), codec_label(video.codec));
+        s.device = video.device.clone();
     }
 
-    let drain = |enc: &mut dyn FnMut(&mut Packet) -> bool, stream: usize, tb: Rational, kept: &mut VecDeque<Kept>, bytes: &mut usize| {
-        let mut pkt = Packet::empty();
-        while enc(&mut pkt) {
-            let at = pkt.pts().unwrap_or(0) as f64 * f64::from(tb.numerator()) / f64::from(tb.denominator());
-            *bytes += pkt.size();
-            kept.push_back(Kept { stream, key: pkt.is_key(), packet: pkt.clone(), at });
-        }
-    };
+    let secs = |t: Option<i64>, tb: Rational| t.unwrap_or(0) as f64 * f64::from(tb.numerator()) / f64::from(tb.denominator());
+    let mut store_err: Option<String> = None;
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -1198,17 +1568,24 @@ fn run_replay(
                 pending.fetch_sub(1, Ordering::Relaxed);
                 let first = *first_index.get_or_insert(f.index);
                 let (w, h) = (frame.width() as usize, frame.height() as usize);
-                for (plane, src, rows, row_bytes) in [(0, &f.y, h, w), (1, &f.uv, h / 2, w)] {
-                    let stride = frame.stride(plane);
-                    let dst = frame.data_mut(plane);
-                    for r in 0..rows {
-                        dst[r * stride..r * stride + row_bytes].copy_from_slice(&src[r * row_bytes..(r + 1) * row_bytes]);
+                if f.y.len() >= w * h && f.uv.len() >= w * h / 2 {
+                    for (plane, src, rows, row_bytes) in [(0, &f.y, h, w), (1, &f.uv, h / 2, w)] {
+                        let stride = frame.stride(plane);
+                        let dst = frame.data_mut(plane);
+                        for r in 0..rows {
+                            dst[r * stride..r * stride + row_bytes].copy_from_slice(&src[r * row_bytes..(r + 1) * row_bytes]);
+                        }
                     }
-                }
-                frame.set_pts(Some((f.index - first) as i64));
-                if video.enc.send_frame(&frame).is_ok() {
-                    let tb = video.time_base;
-                    drain(&mut |p| video.enc.receive_packet(p).is_ok(), 0, tb, &mut kept, &mut bytes);
+                    frame.set_pts(Some((f.index - first) as i64));
+                    if video.enc.send_frame(&frame).is_ok() {
+                        let tb = video.time_base;
+                        let mut pkt = Packet::empty();
+                        while video.enc.receive_packet(&mut pkt).is_ok() {
+                            if let Err(e) = store.push(&pkt, 0, secs(pkt.pts(), tb), secs(pkt.dts(), tb)) {
+                                store_err = Some(e);
+                            }
+                        }
+                    }
                 }
                 lock(&stats).frames += 1;
             }
@@ -1216,98 +1593,136 @@ fn run_replay(
             Err(RecvTimeoutError::Disconnected) => break,
         }
         while let Ok(block) = audio_rx.try_recv() {
+            // The strips' block for this mix block was sent just before it.
+            let stems = stems_rx.as_ref().and_then(|rx| rx.try_recv().ok());
             if first_index.is_none() {
                 continue; // audio starts with the first video frame
             }
+            let silence = vec![0.0f32; block[0].len()];
             for (i, a) in audio.iter_mut().enumerate() {
-                let samples = &block[a.track.min(TRACKS - 1)];
+                let samples: &[f32] = match &a.stem {
+                    Some(id) => stems.as_deref().and_then(|s| crate::audio::stem_samples(s, id)).unwrap_or(&silence[..]),
+                    None => &block[a.track.min(TRACKS - 1)],
+                };
                 a.pending.extend(samples.chunks_exact(2).map(|s| (s[0].clamp(-1.0, 1.0), s[1].clamp(-1.0, 1.0))));
                 while a.pending.len() >= a.frame_size {
-                    let n = a.frame_size;
-                    let mut fr = frame::Audio::new(format::Sample::F32(format::sample::Type::Planar), n, ff::ChannelLayout::STEREO);
-                    fr.set_rate(SAMPLE_RATE);
-                    for (k, (l, r)) in a.pending.drain(..n).enumerate() {
-                        fr.plane_mut::<f32>(0)[k] = l;
-                        fr.plane_mut::<f32>(1)[k] = r;
-                    }
-                    fr.set_pts(Some(a.pts));
-                    a.pts += n as i64;
+                    let fr = a.take_frame();
                     if a.enc.send_frame(&fr).is_ok() {
-                        let enc = &mut a.enc;
-                        drain(&mut |p| enc.receive_packet(p).is_ok(), i + 1, audio_tb, &mut kept, &mut bytes);
+                        let mut pkt = Packet::empty();
+                        while a.enc.receive_packet(&mut pkt).is_ok() {
+                            if let Err(e) = store.push(&pkt, i + 1, secs(pkt.pts(), audio_tb), secs(pkt.dts(), audio_tb)) {
+                                store_err = Some(e);
+                            }
+                        }
                     }
                 }
             }
         }
         // Forget what's older than we keep (plus a little, to start on a keyframe).
-        let newest = kept.back().map_or(0.0, |k| k.at);
-        while kept.front().is_some_and(|k| k.at < newest - keep - 4.0) {
-            if let Some(k) = kept.pop_front() {
-                bytes = bytes.saturating_sub(k.packet.size());
-            }
+        if let Some(newest) = store.newest_video() {
+            store.trim(newest - keep - 4.0);
         }
         {
             let mut s = lock(&stats);
             s.seconds = started.elapsed().as_secs_f64().min(keep);
-            s.kbps = bytes as f64 / 1024.0 / 1024.0; // buffer size in MB, for the stats panel
+            s.kbps = store.bytes as f64 / 1024.0 / 1024.0; // buffer size in MB, for the stats panel
+            if let Some(e) = store_err.take() {
+                s.error = Some(e);
+            }
         }
-        while let Ok((path, reply)) = save_rx.try_recv() {
-            let r = write_replay(&path, &kept, keep, &video, &audio, audio_tb);
+        while let Ok((path, window, reply)) = save_rx.try_recv() {
+            store.flush();
+            let first = first_index.unwrap_or(0) as f64;
+            let range = match window {
+                ReplayWindow::Last => store.newest_video().map(|n| (n - keep, n)),
+                ReplayWindow::Ticks(from, to) => Some(((from as f64 - first) / fps, (to as f64 - first) / fps)),
+            };
+            let r = match range {
+                None => Err("Nothing recorded yet".to_string()),
+                Some((from, to)) => write_clip(&path, &store, from, to, &video, &audio, audio_tb, &cfg.stems).map(|(start, frames)| SavedFile { path: path.clone(), first_tick: (first + start * fps).round() as u64, frames }),
+            };
             if let Err(e) = &r {
                 lock(&stats).error = Some(e.clone());
             }
-            let _ = reply.send(r.map(|()| path));
+            let _ = reply.send(r);
         }
     }
     lock(&stats).state = "stopped".into();
     Ok(())
 }
 
-/// Write the last `keep` seconds (from a video keyframe) to an MP4.
-fn write_replay(path: &str, kept: &VecDeque<Kept>, keep: f64, video: &VideoEnc, audio: &[AudioEnc], audio_tb: Rational) -> Result<(), String> {
-    let newest = kept.iter().rev().find(|k| k.stream == 0).map(|k| k.at).ok_or("Nothing recorded yet")?;
-    // Start on the last video keyframe at or before the window, so the clip is at least `keep`
-    // seconds long (or as much as there is so far).
-    let start = kept
-        .iter()
-        .filter(|k| k.stream == 0 && k.key && k.at <= newest - keep)
-        .map(|k| k.at)
-        .last()
-        .or_else(|| kept.iter().find(|k| k.stream == 0 && k.key).map(|k| k.at))
-        .ok_or("Nothing recorded yet")?;
+/// Write the buffer from the last video keyframe at or before `from` seconds up to `to` seconds,
+/// to an MP4 (or MKV, by the file's extension). Returns (seconds the file starts at, video frames).
+#[allow(clippy::too_many_arguments)]
+fn write_clip(path: &str, store: &Store, from: f64, to: f64, video: &VideoEnc, audio: &[AudioEnc], audio_tb: Rational, stems: &[(String, String)]) -> Result<(f64, u64), String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let videos = || store.entries.iter().filter(|e| e.stream == 0 && e.key);
+    // Start on the last video keyframe at or before the window, so the clip covers it (or as much
+    // as there is so far).
+    let start = videos().filter(|e| e.at <= from + 1e-6).map(|e| e.at).last().or_else(|| videos().next().map(|e| e.at)).ok_or("Nothing recorded yet")?;
     if let Some(parent) = std::path::Path::new(path).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let mut octx = format::output_as(&path, "mp4").map_err(|e| format!("Couldn't create the file: {e}"))?;
+    let container = if path.to_ascii_lowercase().ends_with(".mkv") { "matroska" } else { "mp4" };
+    let mut octx = format::output_as(&path, container).map_err(|e| format!("Couldn't create the file: {e}"))?;
     let mut tbs = Vec::new();
     {
         let mut st = octx.add_stream(encoder::find_by_name(video.ff)).map_err(|e| e.to_string())?;
         st.set_parameters(&video.enc);
         st.set_time_base(video.time_base);
-        hvc1_tag(&mut st, video.codec, "mp4");
+        hvc1_tag(&mut st, video.codec, container);
         tbs.push(video.time_base);
     }
+    let mut stem_names = stems.iter();
     for a in audio {
         let mut st = octx.add_stream(encoder::find(codec::Id::AAC)).map_err(|e| e.to_string())?;
         st.set_parameters(&a.enc);
         st.set_time_base(audio_tb);
+        let name = if a.stem.is_some() { stem_names.next().map_or_else(String::new, |(_, n)| n.clone()) } else { format!("Mix: Track {}", a.track + 1) };
+        let mut meta = Dictionary::new();
+        meta.set("title", &name);
+        meta.set("handler_name", &name);
+        st.set_metadata(meta);
         tbs.push(audio_tb);
     }
     octx.write_header().map_err(|e| format!("Couldn't write the file: {e}"))?;
     // Every stream starts at zero from `start`.
     let offset = |tb: Rational| (start * f64::from(tb.denominator()) / f64::from(tb.numerator())).round() as i64;
-    for k in kept.iter().filter(|k| k.at >= start - 0.0001) {
-        let src_tb = tbs[k.stream];
-        let mut pkt = k.packet.clone();
+    let mut files: std::collections::HashMap<u64, std::fs::File> = std::collections::HashMap::new();
+    let mut frames = 0u64;
+    let mut buf = Vec::new();
+    for e in store.entries.iter().filter(|e| e.at >= start - 0.0001) {
+        // Video: everything decoded up to `to` (by decode time, so no frame loses what it refers
+        // to). Audio: up to `to`.
+        let past = if e.stream == 0 { e.dts_at > to + 1e-6 } else { e.at > to + 1e-6 };
+        if past {
+            continue;
+        }
+        let f = match files.entry(e.seg) {
+            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => v.insert(std::fs::File::open(store.seg_path(e.seg)).map_err(|err| format!("Couldn't read the replay buffer: {err}"))?),
+        };
+        buf.resize(e.len as usize, 0);
+        f.seek(SeekFrom::Start(e.off)).and_then(|_| f.read_exact(&mut buf)).map_err(|err| format!("Couldn't read the replay buffer: {err}"))?;
+        let mut pkt = Packet::copy(&buf);
+        let src_tb = tbs[e.stream];
         let off = offset(src_tb);
-        pkt.set_pts(pkt.pts().map(|t| t - off));
-        pkt.set_dts(pkt.dts().map(|t| t - off));
-        pkt.set_stream(k.stream);
-        let dst_tb = octx.stream(k.stream).map_or(src_tb, |s| s.time_base());
+        pkt.set_pts(e.pts.map(|t| t - off));
+        pkt.set_dts(e.dts.map(|t| t - off));
+        pkt.set_duration(e.dur);
+        if e.key {
+            pkt.set_flags(ff::packet::Flags::KEY);
+        }
+        pkt.set_stream(e.stream);
+        let dst_tb = octx.stream(e.stream).map_or(src_tb, |s| s.time_base());
         pkt.rescale_ts(src_tb, dst_tb);
-        pkt.write_interleaved(&mut octx).map_err(|e| format!("Write failed: {e}"))?;
+        pkt.write_interleaved(&mut octx).map_err(|err| format!("Write failed: {err}"))?;
+        if e.stream == 0 {
+            frames += 1;
+        }
     }
-    octx.write_trailer().map_err(|e| format!("Couldn't finish the file: {e}"))
+    octx.write_trailer().map_err(|e| format!("Couldn't finish the file: {e}"))?;
+    Ok((start, frames))
 }
 
 #[cfg(test)]
@@ -1333,7 +1748,7 @@ mod tests {
             stems: vec![("mic".into(), "Mic".into()), ("music".into(), "Music".into())],
             codec: "h264".into(),
             segment_seconds: 0,
-            renditions: Vec::new(), vertical_size: (0, 0), keyint_sec: 0, b_frames: None, preset: String::new(), profile: String::new(),
+            renditions: Vec::new(), vertical_size: (0, 0), keyint_sec: 0, b_frames: None, preset: String::new(), profile: String::new(), bearer: String::new(),
         };
         let (atx, arx) = mpsc::channel();
         let (stx, srx) = mpsc::channel();
@@ -1364,6 +1779,58 @@ mod tests {
         assert_eq!(titles, vec!["Mix: Track 1", "Mic", "Music"]);
     }
 
+    /// A source on its own with sound: no mixes, one strip's track (kept while muted).
+    #[test]
+    fn a_source_file_gets_one_strips_sound() {
+        init();
+        let path = std::env::temp_dir().join("metrr_iso_audio_test.mkv");
+        let _ = std::fs::remove_file(&path);
+        let mut cfg = small(Target::File { path: path.to_string_lossy().into(), container: "matroska".into() }, "h264", 0);
+        cfg.encoder = "x264".into();
+        cfg.tracks = Vec::new();
+        cfg.stems = vec![(format!("elgato{}", crate::audio::UNMUTED), "Elgato 4K S".into())];
+        let (atx, arx) = mpsc::channel();
+        let (stx, srx) = mpsc::channel();
+        let out = Output::start(cfg, arx, Some(srx));
+        let n = crate::audio::BLOCK_SAMPLES;
+        for i in 0..60u64 {
+            out.push_video(Arc::new(Nv12Frame { index: i, canvas: 0, y: vec![128; 320 * 180], uv: vec![128; 320 * 90] }));
+            std::thread::sleep(Duration::from_millis(5));
+            for _ in 0..3 {
+                // The strip is muted: heard as silence, its kept sound a tone.
+                let tone: Vec<f32> = (0..n).map(|k| ((k / 2) as f32 * 0.06).sin() * 0.5).collect();
+                stx.send(Arc::new(vec![("elgato".to_string(), vec![0.0; n]), (format!("elgato{}", crate::audio::UNMUTED), tone)])).unwrap();
+                atx.send(Arc::new(std::array::from_fn(|_| vec![0.0; n]))).unwrap();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        out.stop().unwrap();
+
+        let mut ictx = format::input(&path).unwrap();
+        let audio: Vec<(String, usize)> = ictx
+            .streams()
+            .filter(|s| s.parameters().medium() == ff::media::Type::Audio)
+            .map(|s| (s.metadata().get("title").unwrap_or("").to_string(), s.index()))
+            .collect();
+        assert_eq!(audio.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), vec!["Elgato 4K S"], "one track, named after the strip");
+        // And it isn't silent: the kept sound went in, not the muted one.
+        let idx = audio[0].1;
+        let params = ictx.stream(idx).unwrap().parameters();
+        let mut dec = codec::context::Context::from_parameters(params).unwrap().decoder().audio().unwrap();
+        let mut loudest = 0.0f32;
+        for (s, pkt) in ictx.packets() {
+            if s.index() != idx {
+                continue;
+            }
+            let _ = dec.send_packet(&pkt);
+            let mut f = frame::Audio::empty();
+            while dec.receive_frame(&mut f).is_ok() {
+                loudest = f.plane::<f32>(0).iter().fold(loudest, |m, v| m.max(v.abs()));
+            }
+        }
+        assert!(loudest > 0.2, "the source file has the strip's sound (peak {loudest})");
+    }
+
     fn feed(out: &Output, frames: u64, sleep_ms: u64) {
         let n = crate::audio::BLOCK_SAMPLES;
         for i in 0..frames {
@@ -1374,7 +1841,7 @@ mod tests {
     }
 
     fn small(target: Target, codec: &str, segment_seconds: u32) -> OutputConfig {
-        OutputConfig { target, width: 320, height: 180, fps: 30, encoder: "auto".into(), bitrate_kbps: 800, audio_bitrate_kbps: 128, tracks: vec![0], stems: vec![], codec: codec.into(), segment_seconds, renditions: Vec::new(), vertical_size: (0, 0), keyint_sec: 0, b_frames: None, preset: String::new(), profile: String::new() }
+        OutputConfig { target, width: 320, height: 180, fps: 30, encoder: "auto".into(), bitrate_kbps: 800, audio_bitrate_kbps: 128, tracks: vec![0], stems: vec![], codec: codec.into(), segment_seconds, renditions: Vec::new(), vertical_size: (0, 0), keyint_sec: 0, b_frames: None, preset: String::new(), profile: String::new(), bearer: String::new() }
     }
 
     /// Video duration (seconds) and frame count of a file.
@@ -1465,6 +1932,160 @@ mod tests {
         assert!(out_dropped < 30, "dropped {out_dropped}"); // a busy PC may drop a few; the clip is still whole
         let ictx = format::input(&saved).unwrap();
         assert_eq!(ictx.streams().filter(|s| s.parameters().medium() == ff::media::Type::Audio).count(), 1);
+    }
+
+    /// Save Clip: a window of render ticks, with every strip on its own track, kept on disk (the
+    /// buffer's folder goes when it stops).
+    #[test]
+    fn replay_window_saves_ticks_with_stems_from_disk() {
+        init();
+        let path = std::env::temp_dir().join("metrr_clip_window_test.mkv");
+        let _ = std::fs::remove_file(&path);
+        let mut cfg = small(Target::Replay { seconds: 8 }, "h264", 0);
+        cfg.stems = vec![("mic".into(), "Mic".into())];
+        let (atx, arx) = mpsc::channel();
+        let (stx, srx) = mpsc::channel();
+        let out = Output::start(cfg, arx, Some(srx));
+        let ready = Instant::now() + Duration::from_secs(20);
+        while out.stats().state != "buffering" && Instant::now() < ready {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let dirs = |root: &std::path::Path| std::fs::read_dir(root).map(|r| r.flatten().filter(|e| e.file_name().to_string_lossy().contains("replay-320x180")).count()).unwrap_or(0);
+        let root = std::env::temp_dir().join("metrr-replay");
+        let n = crate::audio::BLOCK_SAMPLES;
+        // Ticks 1000.. (a buffer started while Metrr had been running a while).
+        for i in 1000..1000 + 300u64 {
+            out.push_video(Arc::new(Nv12Frame { index: i, canvas: 0, y: vec![(i % 200) as u8 + 20; 320 * 180], uv: vec![128; 320 * 90] }));
+            for _ in 0..2 {
+                let tone: Vec<f32> = (0..n).map(|k| ((k / 2) as f32 * 0.06).sin() * 0.5).collect();
+                stx.send(Arc::new(vec![("mic".to_string(), tone)])).unwrap();
+                atx.send(Arc::new(std::array::from_fn(|_| vec![0.1f32; n]))).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(dirs(&root) >= 1, "the buffer lives on disk");
+        // Ticks 1150..1240: 3 s at 30 fps, from the keyframe at or before 1150 (every 2 s = 60 ticks: 1120).
+        let (tx, rx) = mpsc::channel();
+        out.save_window(path.to_string_lossy().into(), ReplayWindow::Ticks(1150, 1240), tx);
+        let saved = rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        out.stop().unwrap();
+        assert!(saved.first_tick <= 1150 && saved.first_tick >= 1150 - 61, "starts on the keyframe before: {}", saved.first_tick);
+        let want = 1240 - saved.first_tick + 1;
+        assert!(saved.frames >= want - 3 && saved.frames <= want + 3, "frames {} (want about {want})", saved.frames);
+        let ictx = format::input(&saved.path).unwrap();
+        let titles: Vec<String> = ictx.streams().filter(|s| s.parameters().medium() == ff::media::Type::Audio).map(|s| s.metadata().get("title").unwrap_or("").to_string()).collect();
+        assert_eq!(titles, vec!["Mix: Track 1".to_string(), "Mic".to_string()]);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(dirs(&root), 0, "its folder is gone after it stops");
+    }
+
+    /// Live captions in a stream: the H.264 carries them as A/53 SEI ("GA94" user data).
+    #[test]
+    fn stream_urls_pick_their_protocol() {
+        assert_eq!(stream_container("rtmp://live.twitch.tv/app/k"), "flv");
+        assert_eq!(stream_container("rtmps://x/app/k"), "flv");
+        assert_eq!(stream_container("srt://ingest.example:9000?streamid=k"), "mpegts");
+        assert_eq!(stream_container(" SRT://x:1"), "mpegts");
+        assert_eq!(stream_container("https://whip.example/whip/endpoint"), "whip");
+        assert_eq!(stream_container("C:/tests/out.flv"), "flv");
+    }
+
+    /// WHIP's audio: Opus from Metrr's float blocks, interleaved.
+    #[test]
+    fn opus_audio_encodes_for_whip() {
+        init();
+        let Ok(mut a) = open_opus(0, 160) else {
+            eprintln!("no libopus here");
+            return;
+        };
+        assert!(a.packed && a.frame_size == 960);
+        for i in 0..48_000 {
+            let v = (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.3;
+            a.pending.push_back((v, -v));
+        }
+        let mut packets = 0;
+        while a.pending.len() >= a.frame_size {
+            let fr = a.take_frame();
+            a.enc.send_frame(&fr).unwrap();
+            let mut pkt = Packet::empty();
+            while a.enc.receive_packet(&mut pkt).is_ok() {
+                packets += 1;
+                assert!(pkt.size() > 10);
+            }
+        }
+        assert!(packets >= 45, "about 50 packets for a second ({packets})");
+    }
+
+    /// SRT: a real SRT connection to FFmpeg listening as the server, checked afterwards.
+    #[test]
+    fn srt_streams_mpegts() {
+        init();
+        if !has_output_protocol("srt") || std::process::Command::new("ffprobe").arg("-version").output().is_err() {
+            eprintln!("no SRT or ffmpeg here");
+            return;
+        }
+        // Streams share the live captions; don't take the captions test's.
+        let _guard = crate::captions::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = std::env::temp_dir().join("metrr_srt_test.ts");
+        let _ = std::fs::remove_file(&path);
+        let port = 47_000 + (std::process::id() % 900) as u16;
+        let mut server = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i", &format!("srt://127.0.0.1:{port}?mode=listener"), "-c", "copy", "-f", "mpegts"])
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let mut cfg = small(Target::Stream { url: format!("srt://127.0.0.1:{port}?mode=caller") }, "h264", 0);
+        cfg.encoder = "x264".into();
+        let (atx, arx) = mpsc::channel();
+        let out = Output::start(cfg, arx, None);
+        for _ in 0..200 {
+            let _ = atx.send(Arc::new(std::array::from_fn(|_| vec![0.1f32; crate::audio::BLOCK_SAMPLES])));
+        }
+        feed(&out, 90, 20);
+        std::thread::sleep(Duration::from_millis(500));
+        let stats = out.stats();
+        out.stop().unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        let _ = server.kill();
+        let _ = server.wait();
+        assert!(stats.frames > 30, "frames went out: {stats:?}");
+        let probe = std::process::Command::new("ffprobe").args(["-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0"]).arg(&path).output().unwrap();
+        let codecs = String::from_utf8_lossy(&probe.stdout);
+        assert!(codecs.contains("h264") && codecs.contains("aac"), "h264 + aac over SRT: {codecs:?}");
+    }
+
+    #[test]
+        fn stream_video_carries_live_captions() {
+        init();
+        let path = std::env::temp_dir().join("metrr_cc_stream_test.flv");
+        let _ = std::fs::remove_file(&path);
+        let _guard = crate::captions::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::captions::test_feed("hello captions");
+        let mut cfg = small(Target::Stream { url: path.to_string_lossy().into() }, "h264", 0);
+        cfg.encoder = "x264".into();
+        // No B-frames: the file is then in display order (players reorder captions with B-frames).
+        cfg.b_frames = Some(0);
+        let (_atx, arx) = mpsc::channel();
+        let out = Output::start(cfg, arx, None);
+        feed(&out, 90, 5);
+        std::thread::sleep(Duration::from_millis(300));
+        out.stop().unwrap();
+        crate::captions::test_feed("");
+        let data = std::fs::read(&path).unwrap();
+        let found = data.windows(4).filter(|w| w == b"GA94").count();
+        assert!(found > 10, "caption SEI in the video ({found})");
+        // And the words are in there: after each "GA94", 0x03, cc_count, 0xFF, then the triplet.
+        let mut text = Vec::new();
+        for i in 0..data.len().saturating_sub(10) {
+            if &data[i..i + 4] == b"GA94" && data[i + 4] == 0x03 && data[i + 7] == 0xFC {
+                text.extend([data[i + 8] & 0x7f, data[i + 9] & 0x7f]);
+            }
+        }
+        let text: String = String::from_utf8_lossy(&text).chars().filter(|c| *c != '\0').collect();
+        assert!(text.contains("hello captions"), "the caption text is in the stream: {text:?}");
     }
 
     /// HEVC recordings (when this FFmpeg has an HEVC encoder that works here).

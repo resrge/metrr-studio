@@ -199,7 +199,7 @@ enum Kind {
     Media { slot: Arc<FrameSlot>, player: MediaPlayer, seen: u64, feed: Option<FeedBuffer> },
     Image { pending: Option<image::RgbaImage> },
     Slideshow { images: SlideImages, order: Vec<usize>, pos: usize, shown: Option<usize>, last_switch: Instant, interval: Duration },
-    Text { file_stamp: Option<SystemTime>, last_check: Instant, dirty: bool },
+    Text { file_stamp: Option<SystemTime>, last_check: Instant, dirty: bool, captions_ver: u64 },
     Color { rgba: [u8; 4], uploaded: bool },
 }
 
@@ -329,7 +329,7 @@ impl Source {
                     (Kind::Image { pending: None }, 0, 0)
                 }
             },
-            SourceDesc::Text { .. } => (Kind::Text { file_stamp: None, last_check: Instant::now(), dirty: true }, 0, 0),
+            SourceDesc::Text { .. } => (Kind::Text { file_stamp: None, last_check: Instant::now(), dirty: true, captions_ver: u64::MAX }, 0, 0),
             SourceDesc::Color { color, width, height } => {
                 let rgba = parse_color(color).unwrap_or_else(|| {
                     start_error = Some(format!("Invalid colour \"{color}\""));
@@ -431,14 +431,26 @@ impl Source {
                     }
                 }
             }
-            Kind::Text { file_stamp, last_check, dirty } => {
-                let SourceDesc::Text { text, file, font, size, bold, italic, color, gradient, outline, outline_color, shadow, shadow_color, align, wrap } = desc
+            Kind::Text { file_stamp, last_check, dirty, captions_ver } => {
+                let SourceDesc::Text { text, file, font, size, bold, italic, color, gradient, outline, outline_color, shadow, shadow_color, align, wrap, captions, lines } = desc
                 else {
                     return;
                 };
                 // Text from a file: check for changes once a second.
                 let mut content = text.clone();
-                if !file.is_empty() {
+                if *captions {
+                    // Live captions: re-drawn whenever they change.
+                    let (ver, now) = crate::captions::text(if *lines == 0 { 2 } else { *lines as usize });
+                    if ver != *captions_ver {
+                        *captions_ver = ver;
+                        *dirty = true;
+                    }
+                    if !*dirty {
+                        return;
+                    }
+                    // Nothing said yet: a space keeps the box (and its place) there.
+                    content = if now.is_empty() { " ".into() } else { now };
+                } else if !file.is_empty() {
                     if last_check.elapsed() >= Duration::from_secs(1) || *dirty {
                         *last_check = Instant::now();
                         let stamp = std::fs::metadata(file).and_then(|m| m.modified()).ok();

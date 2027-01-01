@@ -104,9 +104,9 @@ const ENCODER_NAMES = { nvenc: 'NVIDIA', amf: 'AMD', qsv: 'Intel Quick Sync', vt
 function encoderOverload(r) {
   const busy = r?.busiest;
   if (!busy || busy.count < 6 || busy.id === 'x264') return '';
-  const name = ENCODER_NAMES[busy.id] || 'the GPU';
+  const name = busy.name || ENCODER_NAMES[busy.id] || 'the GPU';
   const fix = r.spare
-    ? `Set Settings → Output → Recording encoder to ${ENCODER_NAMES[r.spare]}: it's idle, and the recording looks the same.`
+    ? `Set Settings → Output → Recording encoder to ${r.spareName || ENCODER_NAMES[r.spare]}: it's idle, and the recording looks the same.`
     : 'Turn off the vertical recording, Dual Format or “Record on its own” on sources you won’t edit, or lower Enhanced Broadcasting’s Max tracks.';
   return `Heads up: the ${name} encoder is making ${busy.count} videos at once (the stream’s tracks, the recording and each source on its own). That’s more than one encoder keeps up with, so the stream and recording can drop frames. ${fix}`;
 }
@@ -410,7 +410,12 @@ function pushScene({ cut = false } = {}) {
         .map((i) => {
         const out = { id: i.id, name: i.name, source: engineSourceOf(i), transform: i.transform, visible: i.visible, ...engineExtras(i, i.id) };
         if (i.cornerRadius > 0) out.cornerRadius = Math.min(2000, Number(i.cornerRadius));
-        if (recordsOwn(i)) out.iso = true;
+        if (recordsOwn(i)) {
+          out.iso = true;
+          // The sound for its own file, worked out here where camera links and names are known.
+          const snd = isoAudioOf(i);
+          if (snd) out.isoAudio = snd;
+        }
         if (i.audio) out.audio = { volume: dbToGain(i.audio.volumeDb), muted: i.audio.muted, tracks: i.audio.tracks, monitor: i.audio.monitor || 'off' };
         return out;
       }),
@@ -775,6 +780,13 @@ function renderSourceMenuExtras() {
   // Graphics sent from Strata (they stay linked: edits there show up here)
   const links = state.strataLinks || [];
   for (const l of links) {
+    if (l.subathon) { // a Subathon graphic: Metrr can draw it live with the real timer and counts
+      const live = document.createElement('button');
+      live.dataset.add = `strata-live:${l.id}`;
+      live.textContent = `Strata Live Subathon: ${l.name}`;
+      live.title = 'The Subathon graphic from Strata, drawn here with the live subathon timer and your sub or bit count';
+      box.appendChild(live);
+    }
     const btn = document.createElement('button');
     btn.dataset.add = `strata:${l.id}`;
     btn.textContent = `Strata: ${l.name}${l.animated ? ' (animated)' : ''}`;
@@ -806,6 +818,15 @@ async function syncStrata() {
     for (const item of allItems()) {
       const l = item.strata && links.find((x) => x.id === item.strata.id);
       if (!l || l.rev <= (item.strata.rev || 0)) continue;
+      if (item.strata.live) { // Live Subathon: new goals / layout / style from Strata
+        if (!l.subathon) continue;
+        const sameSize = item.source.width === l.width && item.source.height === l.height;
+        item.source = { ...item.source, subathon: l.subathon, width: l.width, height: l.height };
+        item.strata = { ...item.strata, rev: l.rev };
+        if (!sameSize) { state.sizes?.delete(item.id); item.pendingFit = 'auto'; }
+        any = true;
+        continue;
+      }
       const prep = await window.studio.strataPrepare(l.id);
       const sameSize = item.strata.width === prep.width && item.strata.height === prep.height;
       item.source = strataSource(prep);
@@ -862,6 +883,15 @@ els.sourceMenu.addEventListener('click', async (e) => {
       id: uid(), name: baseName(path), source: { type: 'image', path },
       transform: defaultTransform(), visible: true, locked: false, pendingFit: 'auto',
     };
+  } else if (kind.startsWith('strata-live:')) {
+    const link = (state.strataLinks || []).find((l) => l.id === kind.slice(12));
+    if (!link?.subathon) return;
+    const src = newWidgetSource({ widget: 'strata-subathon', text: '', doneText: '', width: link.width, height: link.height, look: 'clean' });
+    src.subathon = link.subathon;
+    src.countFrom = /bit/i.test(link.subathon.unit) ? 'bits' : /follow/i.test(link.subathon.unit) ? 'follows' : 'newSubs';
+    src.countStart = 0;
+    item = makeItem(`${link.name} (live)`, src, { pendingFit: 'auto', strata: { id: link.id, rev: link.rev, live: true } });
+    showMessage(`Added “${link.name}” as a Live Subathon — start the timer in its properties; goals tick off as the count goes up.`);
   } else if (kind.startsWith('strata:')) {
     const link = (state.strataLinks || []).find((l) => l.id === kind.slice(7));
     if (!link) return;
@@ -928,6 +958,14 @@ els.sourceMenu.addEventListener('click', async (e) => {
       type: 'browser', id: `page-${uid()}`, url: '', width: 800, height: 600, css: '',
       refreshWhenShown: false, shutdownWhenHidden: false, muted: false,
     }, { pendingFit: 'center' });
+  } else if (kind === 'captions') {
+    // Live captions: a text source that shows what's being said (0.23).
+    state.fonts = state.fonts || (await window.studio.listFonts());
+    item = makeItem('Live captions', {
+      type: 'text', text: '', captions: true, lines: 2, file: '', font: '', size: 44, bold: true, italic: false, color: '#ffffffff',
+      gradient: '', outline: 4, outlineColor: '#000000ff', shadow: true, shadowColor: '#000000aa', align: 'center', wrap: 1400,
+    }, { pendingFit: 'center' });
+    if (!state.settings?.captions?.enabled) showMessage('Turn on live captions in Settings → Output → Live captions so this shows what you say.');
   } else if (kind === 'text') {
     state.fonts = state.fonts || (await window.studio.listFonts());
     item = makeItem('Text', {
@@ -1428,6 +1466,7 @@ function renderProps() {
 
   setValue('pName', bundleOf(item)?.name ?? item.name);
   P('pRecordOwn').checked = recordsOwn(raw(item));
+  renderIsoAudio(item);
   P('pRecordOwnHint').textContent = state.settings?.editableRecording ? '' : '(turn on Editable recording in Settings → Output)';
   const t = item.transform;
   const box = itemBox(item);
@@ -1779,6 +1818,57 @@ P('pRecordOwn').addEventListener('change', () => {
   const item = selectedItem();
   if (!item) return;
   raw(item).recordOwn = P('pRecordOwn').checked;
+  renderIsoAudio(item);
+  changed({ props: false });
+});
+
+// --- Sound in a source's own file (0.23) ---------------------------------------------------------
+// `isoAudio` on the item: unset = automatic, 'none' = video only, else a mixer strip id.
+/** The strip Automatic picks: the source's own sound (a media file, a camera's linked strip),
+ *  else a strip with the same name, else one whose device is named after the source. */
+function autoIsoAudio(item) {
+  if (item.source.type === 'media' && item.audio) return { id: item.id, name: item.name || 'Media' };
+  const strips = state.collection.audio.filter((a) => a.monitor !== 'only');
+  const pick = (a) => (a ? { id: a.id, name: a.name || a.kind } : null);
+  if (item.source.type === 'camera') {
+    const linked = cameraStrip(item.source);
+    if (linked) return pick(linked);
+  }
+  const name = String(item.name || '').trim().toLowerCase();
+  if (!name) return null;
+  return pick(strips.find((a) => String(a.name || '').trim().toLowerCase() === name)) || pick(strips.find((a) => a.kind === 'input' && String(a.device || '').toLowerCase().includes(name)));
+}
+/** The strip whose sound goes in this source's file: { id, name } or null. */
+function isoAudioOf(item) {
+  const v = item.isoAudio;
+  if (v === 'none') return null;
+  if (v) {
+    const a = state.collection.audio.find((x) => x.id === v);
+    if (a) return { id: a.id, name: a.name || a.kind };
+    if (item.source.type === 'media' && v === item.id && item.audio) return { id: item.id, name: item.name || 'Media' };
+  }
+  return autoIsoAudio(item);
+}
+function renderIsoAudio(item) {
+  const it = raw(item);
+  const row = P('pIsoAudioRow');
+  if (!it?.source || !ISO_TYPES.includes(it.source.type)) return;
+  row.hidden = !recordsOwn(it);
+  const sel = P('pIsoAudio');
+  const auto = autoIsoAudio(it);
+  const opts = [['', `Automatic (${auto ? auto.name : 'none found'})`], ['none', 'None (video only)']];
+  if (it.source.type === 'media' && it.audio) opts.push([it.id, `${it.name || 'This file'}'s own sound`]);
+  for (const a of state.collection.audio) if (a.monitor !== 'only') opts.push([a.id, a.name || a.kind]);
+  sel.innerHTML = '';
+  for (const [v, label] of opts) sel.add(new Option(label, v));
+  sel.value = it.isoAudio && opts.some(([v]) => v === it.isoAudio) ? it.isoAudio : '';
+}
+P('pIsoAudio').addEventListener('change', () => {
+  const item = selectedItem();
+  if (!item) return;
+  const v = P('pIsoAudio').value;
+  if (v) raw(item).isoAudio = v;
+  else delete raw(item).isoAudio;
   changed({ props: false });
 });
 
@@ -2095,7 +2185,7 @@ const WIDGET_TEMPLATES = {
   goal: { name: 'Goal bar', widget: 'goal', text: 'Follower goal', look: 'clean', size: 34, width: 900, height: 130, style: { shadow: true, bold: true, glowColor: '#9146ffff' } },
   subathon: { name: 'Subathon timer', widget: 'subathon', text: 'SUBATHON', doneText: 'Subathon over!', look: 'clean', size: 110, width: 820, height: 260, style: { shadow: true, bold: true, glowColor: '#ffd166ff' } },
 };
-const COMMUNITY_KINDS = new Set(['chatbox', 'alerts', 'goal', 'subathon']);
+const COMMUNITY_KINDS = new Set(['chatbox', 'alerts', 'goal', 'subathon', 'strata-subathon']);
 
 const WIDGET_TOKENS = {
   countdown: '{time} is the time left.',
@@ -2333,7 +2423,7 @@ window.studio.onHotkey((ids) => runHotkeys(ids));
 function runHotkeys(ids) {
   for (const id of ids) {
     if (id === 'app|replay') {
-      if (typeof saveReplay === 'function') saveReplay();
+      if (typeof saveReplay === 'function') saveReplay('hotkey').catch(() => {});
       continue;
     }
     const [pageId, action] = id.split('|');
@@ -3003,8 +3093,11 @@ const alphaOf = (c) => ((c || '').replace('#', '').length === 8 ? c.replace('#',
 
 function renderTextProps(item) {
   const src = item.source;
-  setValue('pText', src.text || '');
-  P('pText').disabled = Boolean(src.file);
+  setValue('pText', src.captions ? '' : src.text || '');
+  P('pText').disabled = Boolean(src.file) || Boolean(src.captions);
+  P('pText').placeholder = src.captions ? 'Shows live captions (Settings → Output → Live captions)' : '';
+  P('pCapLinesRow').hidden = !src.captions;
+  P('pCapLines').value = String(src.lines || 2);
   P('pTextFile').textContent = src.file ? ltr(src.file) : 'No file';
   P('pTextFile').title = src.file || '';
   P('pTextFileClear').disabled = !src.file;
@@ -3055,6 +3148,7 @@ function textProp(id, fn, event = 'input') {
   });
 }
 textProp('pText', (el) => ({ text: el.value }));
+textProp('pCapLines', (el) => ({ lines: Number(el.value) || 2 }), 'change');
 textProp('pFont', (el) => ({ font: el.value }), 'change');
 textProp('pFontSize', (el) => (Number(el.value) >= 4 ? { size: Number(el.value) } : null));
 textProp('pTextColor', (el, src) => ({ color: el.value + alphaOf(src.color) }));
@@ -3607,7 +3701,16 @@ async function runRemote(cmd) {
     case 'screenshot':
       return { file: await takeScreenshot() };
     case 'replay':
-      return { file: await saveReplay() };
+      return { file: await saveReplay(cmd.source === 'deck' ? 'deck' : 'api') };
+    case 'saveClip': {
+      // Every field optional: the Settings → Output defaults fill the rest.
+      const opts = { source: ['deck', 'hotkey', 'app', 'api'].includes(cmd.source) ? cmd.source : 'api' };
+      for (const k of ['seconds', 'after']) if (Number.isFinite(cmd[k])) opts[k] = cmd[k];
+      for (const k of ['twitchMarker', 'twitchClip']) if (typeof cmd[k] === 'boolean') opts[k] = cmd[k];
+      if (typeof cmd.label === 'string') opts.label = cmd.label;
+      const clip = await window.studio.saveClip(opts);
+      return { folder: clip.folder, seconds: clip.seconds, editable: clip.editable };
+    }
     default:
       throw new Error(`Unknown command “${cmd.op}”.`);
   }
@@ -4606,8 +4709,9 @@ function applyVoicePreset(a, name) {
   const d = defaultFilters();
   const p = VOICE_PRESETS[name];
   const keepGain = a.filters?.gainDb ?? 0;
+  const keepVst = a.filters?.vst || []; // presets are Metrr's own filters; the plugins stay
   if (!p) {
-    a.filters = { ...d, gainDb: keepGain };
+    a.filters = { ...d, gainDb: keepGain, vst: keepVst };
     return;
   }
   a.filters = {
@@ -4619,6 +4723,7 @@ function applyVoicePreset(a, name) {
     eq: { ...d.eq, ...p.eq },
     deesser: { ...d.deesser, ...p.deesser },
     limiter: { ...d.limiter, ...p.limiter },
+    vst: keepVst,
     preset: name,
   };
 }
@@ -4635,7 +4740,7 @@ const filtersOf = (a) => {
   return f;
 };
 const filtersOn = (a) =>
-  Boolean(a.filters && (a.filters.gainDb || a.filters.suppress || a.filters.gate?.enabled || a.filters.compressor?.enabled || a.filters.eq?.enabled || a.filters.deesser?.enabled || a.filters.limiter?.enabled));
+  Boolean(a.filters && (a.filters.gainDb || a.filters.suppress || a.filters.gate?.enabled || a.filters.compressor?.enabled || a.filters.eq?.enabled || a.filters.deesser?.enabled || a.filters.limiter?.enabled || a.filters.vst?.some((p) => p.enabled !== false)));
 const PRESET_NAMES = { broadcast: 'Broadcast voice', warm: 'Warm & close', bright: 'Bright & clear', noisy: 'Noisy room', gentle: 'Gentle' };
 const filtersSummary = (a) =>
   a.filters.preset && PRESET_NAMES[a.filters.preset]
@@ -4648,6 +4753,7 @@ const filtersSummary = (a) =>
         a.filters.compressor?.enabled ? 'compressor' : '',
         a.filters.deesser?.enabled ? 'de-esser' : '',
         a.filters.limiter?.enabled ? 'limiter' : '',
+        ...(a.filters.vst || []).filter((p) => p.enabled !== false).map((p) => p.name || 'VST3'),
       ]
         .filter(Boolean)
         .join(', ');
@@ -4723,7 +4829,194 @@ function renderFilters() {
   $('fDuckThrVal').textContent = `${duck.thresholdDb} dB`;
   $('fDuckRel').value = String(duck.releaseMs);
   $('fDuckRelVal').textContent = `${(duck.releaseMs / 1000).toFixed(2)} s`;
+  renderVst();
 }
+
+// --- VST3 plugins (0.23) ----------------------------------------------------------------------------
+// a.filters.vst = [{ id, path, name, enabled, state }]: the engine loads each one in a helper and runs
+// them after Metrr's own filters. `state` is the plugin's saved settings, refreshed whenever its window
+// changes them (main polls and sends vst:state).
+const vst = { installed: null, status: new Map(), open: new Set(), params: new Map() };
+
+const vstOf = (a) => (filtersOf(a).vst = Array.isArray(a.filters.vst) ? a.filters.vst : []);
+const fxStrip = () => state.collection.audio.find((x) => x.id === state.fxId);
+
+async function vstLoadInstalled(force = false) {
+  if (vst.installed && !force) return vst.installed;
+  try {
+    vst.installed = await window.studio.vstList();
+  } catch (err) {
+    vst.installed = [];
+    showMessage(`Couldn't look for VST3 plugins: ${err.message}`, 'error');
+  }
+  const pick = $('fVstPick');
+  pick.innerHTML = '';
+  pick.append(new Option(vst.installed.length ? 'Add a plugin…' : 'No VST3 plugins found', ''));
+  for (const p of vst.installed) pick.append(new Option(p.vendor ? `${p.name} — ${p.vendor}` : p.name, p.path));
+  return vst.installed;
+}
+
+function vstChanged() {
+  audioChanged({ render: false });
+  renderVst();
+}
+
+function renderVst() {
+  const a = fxStrip();
+  const box = $('fVstList');
+  if (!a || !box) return;
+  const list = vstOf(a);
+  box.innerHTML = '';
+  list.forEach((p, i) => {
+    const st = vst.status.get(p.id);
+    const row = document.createElement('div');
+    row.className = 'vst-row';
+    const top = document.createElement('div');
+    top.className = 'vst-top';
+    const on = document.createElement('input');
+    on.type = 'checkbox';
+    on.checked = p.enabled !== false;
+    on.title = 'On / off (off unloads it; its settings are kept)';
+    on.addEventListener('change', async () => {
+      if (!on.checked) await vstSaveState(p); // keep what was set in its window just now
+      p.enabled = on.checked;
+      vstChanged();
+    });
+    const name = document.createElement('span');
+    name.className = 'vst-name';
+    name.textContent = p.name || p.path.split(/[\\/]/).pop();
+    name.title = p.path;
+    const info = document.createElement('span');
+    info.className = 'vst-state';
+    if (p.enabled === false) info.textContent = 'off';
+    else if (st?.error) {
+      info.textContent = st.error;
+      info.classList.add('err');
+    } else info.textContent = st?.ready ? (st.latency ? `${((st.latency / 48000) * 1000).toFixed(1)} ms` : 'running') : 'loading…';
+    const btn = (label, title, fn, disabled = false) => {
+      const b = document.createElement('button');
+      b.className = 'btn small';
+      b.textContent = label;
+      b.title = title;
+      b.disabled = disabled;
+      b.addEventListener('click', fn);
+      return b;
+    };
+    const ready = p.enabled !== false && st?.ready;
+    top.append(
+      on,
+      name,
+      info,
+      btn('▲', 'Earlier in the chain', () => {
+        [list[i - 1], list[i]] = [list[i], list[i - 1]];
+        vstChanged();
+      }, i === 0),
+      btn('▼', 'Later in the chain', () => {
+        [list[i + 1], list[i]] = [list[i], list[i + 1]];
+        vstChanged();
+      }, i === list.length - 1),
+      btn('Window', "Open the plugin's own window", () => window.studio.vstOpen(p.id).catch((err) => showMessage(err.message, 'error')), !ready || st?.hasEditor === false),
+      btn(vst.open.has(p.id) ? 'Hide' : 'Controls', 'Simple sliders for its parameters', () => {
+        if (vst.open.has(p.id)) vst.open.delete(p.id);
+        else vst.open.add(p.id);
+        renderVst();
+      }, !ready),
+      btn('✕', 'Remove', () => {
+        list.splice(i, 1);
+        vst.open.delete(p.id);
+        vstChanged();
+      }),
+    );
+    row.append(top);
+    if (ready && vst.open.has(p.id)) row.append(vstParamsBox(p));
+    box.append(row);
+  });
+}
+
+function vstParamsBox(p) {
+  const grid = document.createElement('div');
+  grid.className = 'vst-params';
+  grid.textContent = 'Loading…';
+  window.studio
+    .vstParams(p.id)
+    .then((params) => {
+      grid.textContent = '';
+      const shown = params.slice(0, 64);
+      if (!shown.length) grid.textContent = 'This plugin has no parameters to show here; use its window.';
+      for (const prm of shown) {
+        const label = document.createElement('span');
+        label.textContent = prm.name;
+        label.title = prm.name;
+        const slider = document.createElement('input');
+        slider.type = 'range';
+        slider.min = '0';
+        slider.max = '1';
+        slider.step = prm.steps > 0 ? String(1 / prm.steps) : '0.001';
+        slider.value = String(prm.value);
+        const val = document.createElement('span');
+        val.className = 'pv';
+        val.textContent = prm.display;
+        let busy = false;
+        slider.addEventListener('input', async () => {
+          if (busy) return;
+          busy = true;
+          try {
+            await window.studio.vstSetParam(p.id, prm.id, Number(slider.value));
+            const now = (await window.studio.vstParams(p.id)).find((x) => x.id === prm.id);
+            if (now) val.textContent = now.display;
+          } catch (err) {
+            val.textContent = '—';
+          }
+          busy = false;
+        });
+        slider.addEventListener('change', () => vstSaveState(p).then(() => audioChanged({ render: false })));
+        grid.append(label, slider, val);
+      }
+    })
+    .catch((err) => (grid.textContent = err.message));
+  return grid;
+}
+
+async function vstSaveState(p) {
+  try {
+    const st = await window.studio.vstState(p.id);
+    if (typeof st === 'string' && st) p.state = st;
+  } catch {
+    /* not loaded */
+  }
+}
+
+$('fVstPick').addEventListener('focus', () => vstLoadInstalled());
+$('fVstPick').addEventListener('mousedown', () => vstLoadInstalled());
+$('fVstPick').addEventListener('change', () => {
+  const a = fxStrip();
+  const path = $('fVstPick').value;
+  $('fVstPick').value = '';
+  if (!a || !path) return;
+  const found = (vst.installed || []).find((x) => x.path === path);
+  vstOf(a).push({ id: uid(), path, name: found?.name || '', enabled: true, state: '' });
+  vstChanged();
+});
+$('fVstRescan').addEventListener('click', () => vstLoadInstalled(true));
+$('fVstFolder').addEventListener('click', async () => {
+  if (await window.studio.vstAddFolder()) vstLoadInstalled(true);
+});
+window.studio.onVstStatus((list) => {
+  const before = JSON.stringify([...vst.status.values()].map((s) => [s.id, s.ready, s.error, s.latency]));
+  vst.status = new Map(list.map((s) => [s.id, s]));
+  const after = JSON.stringify(list.map((s) => [s.id, s.ready, s.error, s.latency]));
+  if (before !== after && state.fxId) renderVst();
+});
+window.studio.onVstState(({ id, state: saved }) => {
+  // Its window changed something: keep it with the strip so it comes back next time.
+  for (const a of state.collection.audio) {
+    const p = (a.filters?.vst || []).find((x) => x.id === id);
+    if (p && saved && p.state !== saved) {
+      p.state = saved;
+      audioChanged({ render: false });
+    }
+  }
+});
 
 const defaultDuck = () => ({ enabled: false, under: [], amountDb: 12, thresholdDb: -40, attackMs: 60, releaseMs: 700 });
 function duckOf(a) {
@@ -5074,7 +5367,9 @@ els.streamBtn.addEventListener('click', () => toggleStream().catch(() => {}));
 /** `ask`: confirm before ending (not asked for a Stream Deck press, which is deliberate). */
 async function toggleStream({ ask = true } = {}) {
   if (state.streamBusy) return;
-  if (!state.streaming && !state.settings.stream.hasKey) {
+  // SRT and WHIP addresses can carry everything themselves; a key is optional there (0.24).
+  const keyless = state.settings.stream.service === 'custom' && /^(srt|https?):\/\//i.test(String(state.settings.stream.server || '').trim());
+  if (!state.streaming && !state.settings.stream.hasKey && !keyless) {
     if (!ask) throw new Error('Add your stream key in Metrr’s Settings first.');
     openSettings('stream');
     $('sNote').textContent = 'Add your stream key to go live.';
@@ -5148,7 +5443,7 @@ const SERVICE_HINTS = {
   twitch: 'Find your key at dashboard.twitch.tv → Settings → Stream.',
   youtube: 'Find your key in YouTube Studio → Go live → Stream settings.',
   kick: 'On kick.com → Dashboard → Settings → Stream URL & Key, copy both the Stream URL (rtmps://…) and the key.',
-  custom: 'Paste the RTMP or RTMPS server URL and the stream key from your platform.',
+  custom: 'Paste the server address and stream key from your platform. RTMP / RTMPS: rtmp://…, plus the key. SRT: srt://host:port (the key goes in as the stream ID). WHIP: the https:// address, with its bearer token as the key (if it has one).',
 };
 
 function selectTab(name) {
@@ -5168,6 +5463,7 @@ function renderServiceFields() {
   const fixed = state.settings.serviceServers?.[service];
   $('sServerField').hidden = Boolean(fixed);
   $('sServerLabel').textContent = service === 'kick' ? 'Stream URL (from Kick)' : 'Server';
+  $('sServer').placeholder = service === 'custom' ? 'rtmps://…, srt://… or https://… (WHIP)' : 'rtmps://…';
   $('sKeyHint').textContent = SERVICE_HINTS[service] || '';
 }
 $('sService').addEventListener('change', renderServiceFields);
@@ -5205,15 +5501,15 @@ async function openObsImport() {
   $('obsFolder').textContent = 'The pack’s own folder';
   $('obsModal').hidden = false;
   const list = $('obsList');
-  list.innerHTML = '<li class="empty">Looking for OBS scene collections…</li>';
+  list.innerHTML = '<li class="empty">Looking for OBS and Streamlabs scene collections…</li>';
   const found = await window.studio.obsCollections();
   list.innerHTML = '';
-  if (!found.length) list.innerHTML = '<li class="empty">No OBS scene collections found on this PC. Choose a .json file instead.</li>';
+  if (!found.length) list.innerHTML = '<li class="empty">No OBS or Streamlabs scene collections found on this PC. Choose a .json file instead.</li>';
   for (const c of found) {
     const li = document.createElement('li');
     li.innerHTML = '<span class="n"></span><span class="m"></span>';
     li.querySelector('.n').textContent = c.name;
-    li.querySelector('.m').textContent = `${c.scenes} scene${c.scenes === 1 ? '' : 's'} · ${new Date(c.modified).toLocaleDateString()}`;
+    li.querySelector('.m').textContent = `${c.app === 'streamlabs' ? 'Streamlabs · ' : 'OBS · '}${c.scenes} scene${c.scenes === 1 ? '' : 's'} · ${new Date(c.modified).toLocaleDateString()}`;
     li.addEventListener('click', () => selectObsFile(c.path, li));
     list.appendChild(li);
   }
@@ -5556,7 +5852,7 @@ function renderEnhanced() {
   const note = $('sEnhancedNote');
   const enc = $('sEncoder')?.value;
   const parts = [];
-  if (on && enc === 'x264') parts.push('Twitch wants a GPU encoder (NVIDIA, AMD or Intel) for Enhanced Broadcasting; set Video encoder to Auto or your GPU under Output.');
+  if (on && enc?.startsWith('x264')) parts.push('Twitch wants a GPU encoder (NVIDIA, AMD or Intel) for Enhanced Broadcasting; set Video encoder to Auto or your GPU under Output.');
   if (on && $('sDualFormat').checked) parts.push(`The vertical canvas (${state.collection?.vertical?.width || 1080}×${state.collection?.vertical?.height || 1920}) goes out with your stream even when its pane is hidden. Lay it out with the Vertical button.`);
   if (on) parts.push('If Twitch can’t set it up when you go live, Metrr streams the usual way and tells you why.');
   note.textContent = parts.join(' ');
@@ -5620,8 +5916,23 @@ async function openSettings(tab = 'stream') {
     state.encoders = await window.studio.listEncoders();
   }
   enc.innerHTML = '<option value="auto">Auto (best available)</option>';
-  // The encoder setting is per brand (NVENC / AMF / QuickSync / software); codecs are separate.
+  // One entry per GPU, by its name (0.24): "nvenc" is the first NVIDIA GPU, "nvenc:1" the second.
+  // Without the GPU list (a Mac, an older engine) it's one entry per brand, as before.
+  if (!state.encoderDevices) state.encoderDevices = await window.studio.listEncoderDevices().catch(() => []);
+  const SHORT = { nvenc: 'NVENC', amf: 'AMF', qsv: 'QuickSync' };
   for (const e of state.encoders.filter((x) => !x.codec || x.codec === 'h264')) {
+    const gpus = (state.encoderDevices || []).filter((d) => d.kind === e.id);
+    if (gpus.length) {
+      for (const d of gpus) {
+        const opt = document.createElement('option');
+        opt.value = d.id.endsWith(':0') ? e.id : d.id;
+        const ok = d.codecs.includes('h264') || (d.id.endsWith(':0') && e.available);
+        opt.textContent = `${d.name} (${SHORT[d.kind] || e.name})${ok ? '' : ' (can’t encode)'}`;
+        opt.disabled = !ok;
+        enc.appendChild(opt);
+      }
+      continue;
+    }
     const opt = document.createElement('option');
     opt.value = e.id;
     opt.textContent = e.available ? e.name : `${e.name} (not available on this PC)`;

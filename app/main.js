@@ -14,6 +14,17 @@ let enginePath = null;
 try {
   // Installed builds keep the engine (and its FFmpeg DLLs) outside the asar archive.
   enginePath = path.join(__dirname, '..', 'engine', 'engine.node').replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
+  // Background removal (0.23): ONNX Runtime and the model sit next to the engine; it loads them on
+  // first use (set here so a development build can point elsewhere with the same variables).
+  {
+    const dir = path.dirname(enginePath);
+    const ort = path.join(dir, process.platform === 'win32' ? 'onnxruntime.dll' : process.platform === 'darwin' ? 'libonnxruntime.dylib' : 'libonnxruntime.so');
+    process.env.METRR_ORT_PATH ||= ort;
+    process.env.METRR_SEG_MODEL ||= path.join(dir, 'models', 'selfie_segmentation.onnx');
+  }
+  // VST3 plugins (0.23) run in a helper: this same program run as Node, with the script beside the engine.
+  process.env.METRR_VST_HELPER ||= process.execPath;
+  process.env.METRR_VST_SCRIPT ||= path.join(path.dirname(enginePath), 'vst-helper.js');
   engine = require(enginePath);
 } catch (err) {
   engineLoadError = err.message;
@@ -136,7 +147,16 @@ const defaultSettings = () => ({
   recordCodec: 'h264',
   segmentMinutes: 0,
   // 0.18: the replay buffer (Save replay keeps the last N seconds)
-  replay: { seconds: 30, autoStart: false, openInCutline: false, cutlinePath: '', hotkey: '' },
+  // 0.23: Save Clip. The buffer lives on disk; quality 'stream' (the stream's bitrate) or 'high'
+  // (the recording's); separate sources go in it with Editable recording on (only while recording
+  // if isosOnlyWhileRecording). clip*: what the Save Clip button and hotkey save.
+  replay: { seconds: 120, autoStart: false, openInCutline: false, cutlinePath: '', hotkey: '', quality: 'high', isosOnlyWhileRecording: false, clipSeconds: 30, clipAfter: 0, twitchMarker: true, twitchClip: false },
+  // 0.23: where clips go ('' = Videos/Metrr Studio/Clips, Movies on Mac). Metrr Cut finds it in suite.json.
+  clipsFolder: '',
+  vstFolders: [], // extra places to look for VST3 plugins (besides the standard folders)
+  // 0.23: live captions from one mixer strip ('' = the first microphone), into the stream's video
+  // (toStream) and a .srt next to recordings (srt); hidden: words shown as ***, comma separated.
+  captions: { enabled: false, strip: '', toStream: true, srt: true, hidden: '' },
   // 0.18: more places to stream to at the same time as the main stream
   // [{ id, name, service: 'twitch'|'youtube'|'kick'|'custom', server, keyEnc, bitrateKbps, vertical, enabled }]
   destinations: [],
@@ -148,6 +168,7 @@ const defaultSettings = () => ({
 
 // Ingest servers for the services that have a fixed one. Kick gives each streamer their own
 // server URL (on the Kick dashboard), so it's entered like a custom server.
+const { streamTarget, needsKey } = require('./stream-url');
 const SERVICE_SERVERS = {
   twitch: 'rtmp://live.twitch.tv/app',
   youtube: 'rtmp://a.rtmp.youtube.com/live2',
@@ -239,6 +260,13 @@ const community = new Community({
     const tok = streamInfo.loadToken();
     return tok && tok.platform === 'kick' ? tok : null;
   },
+  // Kick alerts (0.24): through Metrr's server, with the streamer's Kick sign-in.
+  kickHelper: () => streamInfo.apps().kickHelper,
+  kickWith: (fn) => streamInfo.call((tok) => {
+    if (tok.platform !== 'kick') throw new Error('Sign in with Kick first (Settings → Channel).');
+    return fn(tok);
+  }),
+  kickApi: (tok, method, p, body) => streamInfo.kickApi(tok, method, p, body),
   kickCall: (method, p, body) => streamInfo.call((tok) => {
     if (tok.platform !== 'kick') throw new Error('Sign in with Kick first (Settings → Channel).');
     return streamInfo.kickApi(tok, method, p, body);
@@ -678,6 +706,8 @@ ipcMain.handle('audio:set', (_e, json) => {
   try {
     lastEngineAudio = JSON.parse(json);
     editable?.noteAudio(lastEngineAudio);
+    clipHistory.noteAudio(lastEngineAudio);
+    if (settings.captions?.enabled) applyCaptionsSoon();
     const { sources = [] } = lastEngineAudio;
     const entries = sources.map((a) => ({ key: `audio:${a.kind}:${a.device || ''}`, label: a.name || a.kind, type: a.kind }));
     if (noteStarting('audio', entries)) {
@@ -706,6 +736,100 @@ ipcMain.handle('encoders:list', async () => {
   if (!encoderList) encoderList = await engine.listEncoders();
   return encoderList;
 });
+
+/** An encoder setting: "auto", a kind ("nvenc"), or a kind on one GPU ("nvenc:1", 0.24). */
+function isEncoderId(v) {
+  return typeof v === 'string' && /^(auto|nvenc|amf|qsv|vt|x264)(:\d{1,2})?$/.test(v);
+}
+
+// --- Encoder devices and load (0.24) -------------------------------------------------------------------
+// Each GPU that can encode, by name, and how busy its video encoder is (Windows' "Video Encode"
+// counters, the same as Task Manager's graph). Probed once; the load is read every second while
+// Metrr runs and sent to the window for the stats panel.
+let encoderDevices = null;
+async function listEncoderDevices() {
+  if (encoderDevices) return encoderDevices;
+  if (!engine?.listEncoderDevices) return [];
+  try {
+    encoderDevices = await engine.listEncoderDevices();
+  } catch (err) {
+    trace('encoder devices failed', String(err?.message || err));
+    encoderDevices = [];
+  }
+  trace('encoder devices', encoderDevices.map((d) => `${d.id} ${d.name} [${d.codecs.join(',')}]`));
+  return encoderDevices;
+}
+ipcMain.handle('encoders:devices', () => listEncoderDevices());
+
+/** "nvenc" / "nvenc:1" / "" → the device id an output reports ("nvenc:0"), for matching. */
+const deviceIdOf = (enc = '') => (/^(nvenc|amf|qsv)$/.test(enc) ? `${enc}:0` : enc);
+
+let encoderLoadNow = []; // [{ id, name, percent, outputs: [ids] }]
+function readEncoderLoad() {
+  if (!engine?.encoderLoad || !encoderDevices?.length) return [];
+  let raw = [];
+  let outs = [];
+  try {
+    raw = engine.encoderLoad();
+    outs = (engine.getStatus().outputs || []).filter((o) => !['stopped', 'error'].includes(o.state));
+  } catch {
+    return encoderLoadNow;
+  }
+  const byLuid = new Map(raw.map((r) => [r.luid, r.percent]));
+  encoderLoadNow = encoderDevices.map((d) => ({
+    id: d.id,
+    name: d.name,
+    percent: Math.round(byLuid.get(d.luid) ?? 0),
+    outputs: outs.filter((o) => o.device === d.id).map((o) => o.id),
+  }));
+  return encoderLoadNow;
+}
+app.whenReady().then(() => {
+  setTimeout(() => listEncoderDevices().catch(() => {}), 4000); // after startup settles
+  setInterval(() => {
+    const load = encoderDevices?.length ? readEncoderLoad() : [];
+    if (load.length && win && !win.isDestroyed()) win.webContents.send('encoder:load', load);
+    guardStream(load);
+  }, 1000).unref?.();
+});
+ipcMain.handle('encoders:load', () => encoderLoadNow);
+
+// --- The stream comes first (0.24) -------------------------------------------------------------------
+// If the stream drops frames because its encoder is flat out and the replay buffer shares that
+// encoder, stop the buffer's separate sources, then the buffer, and say so (see stream-guard.js).
+const { StreamGuard } = require('./stream-guard');
+const streamGuard = new StreamGuard();
+let guarding = false;
+function guardStream(load) {
+  if (!engine || guarding) return;
+  let outs;
+  try {
+    outs = (engine.getStatus().outputs || []).filter((o) => !['stopped', 'error'].includes(o.state));
+  } catch {
+    return;
+  }
+  const keyOf = (o) => o.device || encoderIdOf(o.encoder);
+  const st = outs.find((o) => o.id === 'stream' && o.state === 'live');
+  const decision = streamGuard.step({
+    now: Date.now(),
+    stream: st ? { frames: st.frames, dropped: st.dropped, kbps: st.kbps, targetKbps: (st.trackKbps || []).length > 1 ? 0 : settings.streamBitrateKbps, key: keyOf(st) } : null,
+    load: Object.fromEntries(load.map((d) => [d.id, d.percent])),
+    replay: outs.filter((o) => o.id === 'replay' || o.id.startsWith('replay-iso')).map((o) => ({ id: o.id, key: keyOf(o) })),
+  });
+  if (!decision) return;
+  guarding = true;
+  trace('stream guard', decision);
+  const done = (message) => {
+    toWindow('encoder:guard', { action: decision.action, message });
+    guarding = false;
+  };
+  if (decision.action === 'drop-isos') {
+    replayIsosHeld = true;
+    syncReplayIsos().then(() => done(`${decision.reason} To keep the stream smooth, the replay buffer stopped keeping sources on their own; clips still get the full program. It comes back the next time the replay buffer starts.`), () => done(decision.reason));
+  } else {
+    stopReplay().then(() => done(`${decision.reason} To keep the stream smooth, the replay buffer stopped. Turn it back on when you're ready, or set Settings → Output → Recording encoder to another GPU.`), () => done(decision.reason));
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Asset vault: file backups, missing-file restore, snapshots, packs
@@ -752,12 +876,14 @@ const safeCall = (fn, fallback) => {
 };
 
 // OBS keeps its scene collections in %APPDATA% (Windows), ~/Library/Application Support (macOS).
-ipcMain.handle('import:obs-list', () => obsImport.findObsCollections(app.getPath('appData')));
+const slobsImport = require('./importers/streamlabs');
+// Streamlabs Desktop's collections are listed with OBS's (0.23): the same importer reads both.
+ipcMain.handle('import:obs-list', () => [...obsImport.findObsCollections(app.getPath('appData')), ...slobsImport.findStreamlabsCollections(app.getPath('appData'))]);
 ipcMain.handle('import:obs-browse', async () => {
   const result = await dialog.showOpenDialog(win, {
-    title: 'Choose an OBS scene collection (.json)',
+    title: 'Choose an OBS or Streamlabs scene collection (.json)',
     properties: ['openFile'],
-    filters: [{ name: 'OBS scene collection', extensions: ['json'] }],
+    filters: [{ name: 'Scene collection', extensions: ['json'] }],
   });
   return result.canceled ? null : result.filePaths[0];
 });
@@ -767,7 +893,14 @@ ipcMain.handle('import:pick-folder', async () => {
 });
 ipcMain.handle('import:obs-run', async (_e, file, options = {}) => {
   trace('import: reading', path.basename(String(file)));
-  const obs = JSON.parse(fs.readFileSync(String(file), 'utf8'));
+  let obs = JSON.parse(fs.readFileSync(String(file), 'utf8'));
+  // A Streamlabs Desktop collection: turned into OBS's shape first (same source types inside).
+  const slobsNotes = [];
+  if (slobsImport.isStreamlabs(obs)) {
+    const listed = slobsImport.findStreamlabsCollections(app.getPath('appData')).find((c) => c.path === String(file));
+    obs = slobsImport.toObs(obs, listed?.name || path.basename(String(file), '.json'), slobsNotes);
+    trace('import: Streamlabs collection', { sources: obs.sources.length });
+  }
   const ids = obsImport.endpointIds(obs);
   let names = [];
   try {
@@ -808,6 +941,7 @@ ipcMain.handle('import:obs-run', async (_e, file, options = {}) => {
     nestedAsBundles: options.bundles !== false,
   };
   const result = obsImport.convertObs(obs, env);
+  if (slobsNotes.length && result.report) result.report.notes = [...(result.report.notes || []), ...slobsNotes];
   trace('import: converted', result.report && { scenes: result.report.scenes, sources: result.report.sources, audio: result.report.audio });
   return result;
 });
@@ -872,6 +1006,8 @@ ipcMain.handle('engine:set-collection', (_e, json) => {
     parsed = JSON.parse(json);
     lastEngineCollection = parsed;
     editable?.note(parsed);
+    clipHistory.note(parsed);
+    if (replayIsos.length || (settings.editableRecording && outputRunning('replay'))) syncReplayIsosSoon();
     const entries = nativeVideoEntries(parsed);
     if (noteStarting('video', entries)) {
       traceVideo = true;
@@ -976,7 +1112,9 @@ ipcMain.handle('settings:update', async (_e, patch) => {
   if (patch.fps !== undefined && patch.fps !== settings.fps) browserSources.setFps(patch.fps);
   const plain = ['bitrateKbps', 'recordFormat', 'recordTracks', 'encoder', 'streamBitrateKbps', 'streamTrack', 'vodTrack', 'editableRecording', 'editableOnlyLive'];
   if (['h264', 'hevc', 'av1'].includes(patch.recordCodec)) settings.recordCodec = patch.recordCodec;
-  for (const k of ['recordEncoder', 'isoEncoder']) if (['', 'auto', 'nvenc', 'amf', 'qsv', 'vt', 'x264'].includes(patch[k])) settings[k] = patch[k];
+  // "nvenc:1" = the second NVIDIA GPU (0.24); plain "nvenc" = the first.
+  for (const k of ['recordEncoder', 'isoEncoder']) if (patch[k] === '' || isEncoderId(patch[k])) settings[k] = patch[k];
+  if (patch.encoder !== undefined && !isEncoderId(patch.encoder)) delete patch.encoder;
   if (['auto', 'canvas', '1080', '720'].includes(patch.streamResolution)) settings.streamResolution = patch.streamResolution;
   if (Number.isFinite(patch.segmentMinutes)) settings.segmentMinutes = Math.round(Math.min(720, Math.max(0, patch.segmentMinutes)));
   if (patch.replay && typeof patch.replay === 'object') {
@@ -986,6 +1124,25 @@ ipcMain.handle('settings:update', async (_e, patch) => {
     if (typeof r.openInCutline === 'boolean') settings.replay.openInCutline = r.openInCutline;
     if (typeof r.cutlinePath === 'string') settings.replay.cutlinePath = r.cutlinePath.trim().slice(0, 500);
     if (typeof r.hotkey === 'string') settings.replay.hotkey = r.hotkey.slice(0, 60);
+    if (['stream', 'high'].includes(r.quality)) settings.replay.quality = r.quality;
+    if (typeof r.isosOnlyWhileRecording === 'boolean') settings.replay.isosOnlyWhileRecording = r.isosOnlyWhileRecording;
+    if (Number.isFinite(r.clipSeconds)) settings.replay.clipSeconds = Math.round(Math.min(600, Math.max(5, r.clipSeconds)));
+    if (Number.isFinite(r.clipAfter)) settings.replay.clipAfter = Math.round(Math.min(60, Math.max(0, r.clipAfter)));
+    if (typeof r.twitchMarker === 'boolean') settings.replay.twitchMarker = r.twitchMarker;
+    if (typeof r.twitchClip === 'boolean') settings.replay.twitchClip = r.twitchClip;
+  }
+  if (patch.captions && typeof patch.captions === 'object') {
+    const c = patch.captions;
+    if (typeof c.enabled === 'boolean') settings.captions.enabled = c.enabled;
+    if (typeof c.strip === 'string') settings.captions.strip = c.strip.slice(0, 100);
+    if (typeof c.toStream === 'boolean') settings.captions.toStream = c.toStream;
+    if (typeof c.srt === 'boolean') settings.captions.srt = c.srt;
+    if (typeof c.hidden === 'string') settings.captions.hidden = c.hidden.slice(0, 2000);
+    applyCaptionsSoon();
+  }
+  if (typeof patch.clipsFolder === 'string') {
+    settings.clipsFolder = patch.clipsFolder.trim().slice(0, 500);
+    writeSuiteSoon();
   }
   if (Array.isArray(patch.destinations)) settings.destinations = cleanDestinations(patch.destinations);
   if (typeof patch.setupDone === 'boolean') settings.setupDone = patch.setupDone;
@@ -1221,7 +1378,7 @@ function encodeLoad() {
     for (const o of engine?.getStatus().outputs || []) {
       if (['stopped', 'error'].includes(o.state) || !o.encoder) continue;
       const n = Number(/× (\d+) tracks/.exec(o.encoder)?.[1]) || 1;
-      const id = encoderIdOf(o.encoder) || 'other';
+      const id = o.device || encoderIdOf(o.encoder) || 'other';
       load.total += n;
       load.by[id] = (load.by[id] || 0) + n;
     }
@@ -1233,7 +1390,8 @@ function encodeLoad() {
 /** The encoder the running stream uses, or ''. */
 const streamEncoderId = () => {
   try {
-    return encoderIdOf((engine?.getStatus().outputs || []).find((o) => o.id === 'stream' && !['stopped', 'error'].includes(o.state))?.encoder);
+    const o = (engine?.getStatus().outputs || []).find((x) => x.id === 'stream' && !['stopped', 'error'].includes(x.state));
+    return o?.device || encoderIdOf(o?.encoder);
   } catch {
     return '';
   }
@@ -1258,12 +1416,13 @@ async function startOnEncoder(opts, notices) {
  * the same and leaves room so the stream doesn't drop frames.
  */
 function recordPreset(encoder) {
-  const shared = streamEncoderId();
-  const mine = encoder === 'auto' || !encoder ? shared : encoder;
-  return shared === 'nvenc' && mine === 'nvenc' && (encodeLoad().by.nvenc || 0) > 1 ? 'p4' : undefined;
+  const shared = deviceIdOf(streamEncoderId()); // "nvenc:0"
+  const mine = encoder === 'auto' || !encoder ? shared : deviceIdOf(encoder);
+  return /^nvenc/.test(shared) && mine === shared && (encodeLoad().by[shared] || 0) > 1 ? 'p4' : undefined;
 }
 
 ipcMain.handle('record:start', async () => {
+  recordingStartedMs = Date.now();
   const ext = settings.recordFormat === 'mkv' ? 'mkv' : 'mp4';
   const name = `Recording ${timestamp()}`;
   const notices = [];
@@ -1298,6 +1457,7 @@ ipcMain.handle('record:start', async () => {
         trace('vertical recording failed', String(err?.message || err));
       }
     }
+    if (settings.replay.isosOnlyWhileRecording) syncReplayIsosSoon();
     return { file, verticalFile, ...(await loadReport(notices)) };
   }
   // Editable: everything in a folder of its own.
@@ -1322,6 +1482,7 @@ ipcMain.handle('record:start', async () => {
   verticalWithMain = rec.verticalStarted;
   editable = rec;
   trace('editable recording', { folder, stems: rec.stems.length, sources: rec.isos.length, vertical: rec.verticalStarted });
+  if (settings.replay.isosOnlyWhileRecording) syncReplayIsosSoon();
   return { file, verticalFile: rec.verticalStarted ? verticalFile : null, ...(await loadReport(notices)), editable: { folder, stems: rec.stems.length, sources: rec.isos.map((i) => i.name), skipped, vertical: rec.verticalStarted } };
 });
 
@@ -1335,15 +1496,33 @@ async function loadReport(notices = []) {
   const load = encodeLoad();
   const [busiest, count] = Object.entries(load.by).sort((a, b) => b[1] - a[1])[0] || ['', 0];
   let spare = '';
+  let spareName = '';
+  let busiestName = '';
   try {
-    if (!encoderList && engine) encoderList = await engine.listEncoders();
-    const have = new Set((encoderList || []).filter((e) => e.available && e.codec === 'h264').map((e) => e.id));
-    spare = ['amf', 'qsv', 'nvenc'].find((id) => id !== busiest && have.has(id) && !load.by[id]) || '';
+    // An idle GPU encoder, by name (0.24): another GPU of any maker, the processor's graphics first.
+    const devices = (await listEncoderDevices()).filter((d) => d.codecs.includes('h264'));
+    busiestName = devices.find((d) => d.id === busiest)?.name || '';
+    const idle = devices.filter((d) => d.id !== busiest && !load.by[d.id]).sort((a, b) => ['amf', 'qsv', 'nvenc'].indexOf(a.kind) - ['amf', 'qsv', 'nvenc'].indexOf(b.kind));
+    if (idle[0]) {
+      spare = idle[0].id.replace(/:0$/, '');
+      spareName = idle[0].name;
+    } else if (!devices.length) {
+      if (!encoderList && engine) encoderList = await engine.listEncoders();
+      const have = new Set((encoderList || []).filter((e) => e.available && e.codec === 'h264').map((e) => e.id));
+      const kind = busiest.replace(/:.*/, '');
+      spare = ['amf', 'qsv', 'nvenc'].find((id) => id !== kind && have.has(id) && !load.by[id] && !load.by[`${id}:0`]) || '';
+    }
   } catch {
     /* no list: no suggestion */
   }
   if (count >= 6) trace('encoders: heavy', { encodes: load.total, by: load.by, spare });
-  return { encodes: load.total, busiest: { id: busiest, count }, spare, notices };
+  return { encodes: load.total, busiest: { id: busiest.replace(/:.*/, ''), device: busiest, name: busiestName, count }, spare: spare.replace(/:.*/, ''), spareId: spare, spareName, notices };
+}
+
+let replaySyncTimer = null;
+function syncReplayIsosSoon() {
+  clearTimeout(replaySyncTimer);
+  replaySyncTimer = setTimeout(() => syncReplayIsos().catch(() => {}), 500);
 }
 
 /** The vertical recording started by Start Recording (stopped with it). */
@@ -1379,6 +1558,8 @@ ipcMain.handle('record:stop', async () => {
     verticalWithMain ? engine.stopOutput('record-v').catch(() => null) : null,
   ]);
   verticalWithMain = false;
+  if (settings.replay.isosOnlyWhileRecording) syncReplayIsosSoon();
+  writeCaptionsSrt(typeof file === 'string' ? file : null, recordingStartedMs);
   return folder ? { file, folder, verticalFile } : { file, verticalFile };
 });
 
@@ -1459,7 +1640,7 @@ async function startMainStream({ noDual = false, noEnhanced = false } = {}) {
   const server = streamServer();
   const key = loadStreamKey();
   if (!server) throw new Error('Set your stream server in Settings → Stream.');
-  if (!key) throw new Error('Add your stream key in Settings → Stream.');
+  if (!key && needsKey(server)) throw new Error('Add your stream key in Settings → Stream.');
   const problems = [];
   let enhanced = null;
   if (settings.stream.service === 'twitch' && settings.stream.enhanced && !noEnhanced) {
@@ -1488,7 +1669,7 @@ async function startMainStream({ noDual = false, noEnhanced = false } = {}) {
     const size = streamSize();
     await requireEngine().startOutput({
       id: 'stream',
-      url: `${server.replace(/\/+$/, '')}/${key}`,
+      ...streamTarget(server, key), // RTMP(S), SRT or WHIP (0.24)
       encoder: settings.encoder,
       bitrateKbps: settings.streamBitrateKbps,
       audioBitrateKbps: settings.audioBitrateKbps,
@@ -1546,10 +1727,10 @@ async function startDestination(d) {
   const server = (DESTINATION_SERVERS[d.service] || d.server || '').trim();
   const key = unseal(d.keyEnc);
   if (!server) throw new Error('No server set');
-  if (!key) throw new Error('No stream key set');
+  if (!key && needsKey(server)) throw new Error('No stream key set');
   await requireEngine().startOutput({
     id: `stream-${d.id}`,
-    url: `${server.replace(/\/+$/, '')}/${key}`,
+    ...streamTarget(server, key),
     encoder: settings.encoder,
     bitrateKbps: d.bitrateKbps,
     audioBitrateKbps: settings.audioBitrateKbps,
@@ -1574,18 +1755,360 @@ ipcMain.handle('destination:start', async (_e, id) => {
 });
 ipcMain.handle('destination:stop', (_e, id) => (engine && outputRunning(`stream-${id}`) ? engine.stopOutput(`stream-${id}`) : null));
 
-// --- Replay buffer: keep the last N seconds, save them with a hotkey ----------------------------
+// --- Live captions (0.23) ----------------------------------------------------------------------------
+// Speech from one mixer strip becomes text on this PC: a streaming speech model (sherpa-onnx's
+// small English Zipformer, Apache-2.0, about 45 MB) downloaded the first time captions are turned
+// on, run by the engine with ONNX Runtime. Captions show in a Captions source, ride in the
+// stream's video as closed captions, and are saved as a .srt next to recordings.
+const CAPTIONS_MODEL = {
+  name: 'sherpa-onnx-streaming-zipformer-en-20M-2023-02-17',
+  url: 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17.tar.bz2',
+  keep: /^(encoder|decoder|joiner)-.*\.int8\.onnx$|^tokens\.txt$|^README\.md$/,
+};
+const captionsDir = () => path.join(app.getPath('userData'), 'models', 'captions-en');
+function captionsModelReady() {
+  try {
+    const files = fs.readdirSync(captionsDir());
+    return files.includes('tokens.txt') && ['encoder', 'decoder', 'joiner'].every((p) => files.some((f) => f.startsWith(p) && f.endsWith('.onnx')));
+  } catch {
+    return false;
+  }
+}
+let captionsDownload = null;
+/** Download and unpack the speech model (once). Progress goes to the window. */
+function downloadCaptionsModel() {
+  if (captionsModelReady()) return Promise.resolve(captionsDir());
+  if (captionsDownload) return captionsDownload;
+  const send = (st) => win && !win.isDestroyed() && win.webContents.send('captions:progress', st);
+  captionsDownload = (async () => {
+    const root = path.join(app.getPath('userData'), 'models');
+    fs.mkdirSync(root, { recursive: true });
+    const archive = path.join(root, 'captions-download.tar.bz2');
+    trace('captions: downloading the model');
+    const res = await net.fetch(CAPTIONS_MODEL.url);
+    if (!res.ok || !res.body) throw new Error(`Couldn't download the captions model (HTTP ${res.status})`);
+    const total = Number(res.headers.get('content-length')) || 0;
+    const out = fs.createWriteStream(archive);
+    let got = 0;
+    let shown = 0;
+    for await (const chunk of res.body) {
+      out.write(chunk);
+      got += chunk.length;
+      if (got - shown > 2e6) {
+        shown = got;
+        send({ state: 'downloading', percent: total ? Math.round((got / total) * 100) : null, mb: Math.round(got / 1e6) });
+      }
+    }
+    await new Promise((resolve, reject) => out.end((e) => (e ? reject(e) : resolve())));
+    send({ state: 'unpacking' });
+    // Windows 10+ and macOS both ship bsdtar, which reads .tar.bz2.
+    const tmp = path.join(root, 'captions-unpack');
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.mkdirSync(tmp, { recursive: true });
+    const r = require('node:child_process').spawnSync('tar', ['-xjf', archive, '-C', tmp], { windowsHide: true });
+    fs.rmSync(archive, { force: true });
+    if (r.status !== 0) throw new Error(`Couldn't unpack the captions model (${String(r.stderr || '').trim() || 'tar failed'})`);
+    const inner = path.join(tmp, CAPTIONS_MODEL.name);
+    const dest = captionsDir();
+    fs.rmSync(dest, { recursive: true, force: true });
+    fs.mkdirSync(dest, { recursive: true });
+    // Only the small (int8) model files are kept.
+    for (const f of fs.readdirSync(inner)) if (CAPTIONS_MODEL.keep.test(f)) fs.renameSync(path.join(inner, f), path.join(dest, f));
+    fs.rmSync(tmp, { recursive: true, force: true });
+    if (!captionsModelReady()) throw new Error('The captions model download was incomplete');
+    trace('captions: model ready');
+    send({ state: 'ready' });
+    return dest;
+  })().finally(() => {
+    captionsDownload = null;
+  });
+  captionsDownload.catch((e) => {
+    trace('captions: download failed', String(e?.message || e));
+    send({ state: 'error', error: String(e?.message || e) });
+  });
+  return captionsDownload;
+}
+// ---------------------------------------------------------------------------
+// VST3 plugins on mixer strips (0.23)
+// ---------------------------------------------------------------------------
+// The engine hosts them in a helper process; here we list what's installed, pass through the
+// controls, and when a plugin's own window changes its settings, fetch its state and hand it to the
+// renderer, which saves it with the strip's filters (collection.audio[].filters.vst[].state).
+ipcMain.handle('vst:list', () => {
+  const extra = (settings.vstFolders || []).filter((d) => typeof d === 'string' && d);
+  return requireEngine().listVstPlugins(extra);
+});
+ipcMain.handle('vst:status', () => (engine ? engine.vstStatus() : []));
+ipcMain.handle('vst:open', (_e, id) => requireEngine().vstOpenEditor(String(id)));
+ipcMain.handle('vst:params', (_e, id) => requireEngine().vstParams(String(id)));
+ipcMain.handle('vst:set-param', (_e, id, param, value) => requireEngine().vstSetParam(String(id), Number(param) >>> 0, Math.min(1, Math.max(0, Number(value) || 0))));
+ipcMain.handle('vst:state', (_e, id) => requireEngine().vstState(String(id)));
+ipcMain.handle('vst:add-folder', async () => {
+  const r = await dialog.showOpenDialog(win, { title: 'Add a VST3 folder', properties: ['openDirectory'] });
+  if (r.canceled || !r.filePaths[0]) return null;
+  settings.vstFolders = [...new Set([...(settings.vstFolders || []), r.filePaths[0]])].slice(0, 20);
+  writeJson('settings.json', settings);
+  return r.filePaths[0];
+});
+
+let vstPoll = null;
+function startVstPoll() {
+  if (vstPoll || !engine) return;
+  vstPoll = setInterval(async () => {
+    let list;
+    try {
+      list = engine.vstStatus();
+    } catch {
+      return;
+    }
+    if (win && !win.isDestroyed()) win.webContents.send('vst:status', list);
+    for (const s of list.filter((x) => x.dirty && x.ready)) {
+      try {
+        const state = await engine.vstState(s.id);
+        if (win && !win.isDestroyed()) win.webContents.send('vst:state', { id: s.id, state });
+      } catch {
+        /* closed meanwhile */
+      }
+    }
+  }, 1000);
+}
+app.whenReady().then(startVstPoll);
+
+ipcMain.handle('captions:status', () => ({ ready: captionsModelReady(), downloading: Boolean(captionsDownload) }));
+ipcMain.handle('captions:download', () => downloadCaptionsModel().then(() => true));
+
+/** The strip captions listen to: the one chosen, else the first microphone. */
+function captionsStrip() {
+  const strips = lastEngineAudio?.sources || [];
+  const set = settings.captions.strip;
+  if (set && strips.some((a) => a.id === set)) return set;
+  return strips.find((a) => a.kind === 'input' && /mic|microphone/i.test(`${a.name} ${a.device}`))?.id || strips.find((a) => a.kind === 'input')?.id || '';
+}
+
+let captionsTimer = null;
+let captionsApplied = '';
+function applyCaptionsSoon() {
+  clearTimeout(captionsTimer);
+  captionsTimer = setTimeout(applyCaptions, 300);
+}
+function applyCaptions() {
+  if (!engine?.setCaptions) return;
+  const c = settings.captions;
+  const on = Boolean(c.enabled) && captionsModelReady();
+  const opts = {
+    on,
+    strip: on ? captionsStrip() : '',
+    modelDir: on ? captionsDir() : '',
+    toStream: c.toStream !== false,
+    hidden: String(c.hidden || '').split(',').map((w) => w.trim()).filter(Boolean),
+  };
+  const key = JSON.stringify(opts);
+  if (key === captionsApplied) return;
+  captionsApplied = key;
+  if (on && !opts.strip) trace('captions: no microphone strip to listen to');
+  engine.setCaptions(opts);
+  trace('captions', { on, strip: opts.strip ? (lastEngineAudio?.sources || []).find((a) => a.id === opts.strip)?.name : '' });
+}
+// Problems (model, runtime) once, in the window.
+let captionsErrorShown = '';
+setInterval(() => {
+  if (!engine?.captionsState || !settings?.captions?.enabled) return;
+  try {
+    const st = engine.captionsState(2);
+    if (st.error && st.error !== captionsErrorShown) {
+      captionsErrorShown = st.error;
+      trace('captions: error', st.error);
+      win?.webContents.send('captions:error', st.error);
+    }
+  } catch {
+    /* engine busy */
+  }
+}, 3000).unref?.();
+
+/** A recording's captions as a .srt next to it (from `startMs`, ms since 1970). */
+function writeCaptionsSrt(file, startMs) {
+  if (!engine?.captionLines || !settings.captions?.enabled || !settings.captions.srt || !file || !startMs) return null;
+  try {
+    const lines = engine.captionLines(startMs).filter((l) => l.text.trim());
+    if (!lines.length) return null;
+    const ts = (ms) => {
+      const t = Math.max(0, Math.round(ms));
+      const pad = (n, w = 2) => String(n).padStart(w, '0');
+      return `${pad(Math.floor(t / 3600000))}:${pad(Math.floor(t / 60000) % 60)}:${pad(Math.floor(t / 1000) % 60)},${pad(t % 1000, 3)}`;
+    };
+    const body = lines.map((l, i) => `${i + 1}\n${ts(l.startMs - startMs)} --> ${ts(Math.max(l.endMs, l.startMs + 800) - startMs)}\n${l.text}\n`).join('\n');
+    const srt = file.replace(/\.[^.\\/]+$/, '') + '.srt';
+    fs.writeFileSync(srt, body);
+    trace('captions: saved', path.basename(srt));
+    return srt;
+  } catch (err) {
+    trace('captions: .srt failed', String(err?.message || err));
+    return null;
+  }
+}
+let recordingStartedMs = 0;
+
+// --- Replay buffer and Save Clip (0.18, 0.23) ------------------------------------------------------
+// The buffer keeps the last N seconds on disk. With Editable recording on, each mixer strip goes on
+// its own track, and every source ticked "Record on its own" gets a buffer of its own
+// ("replay-iso:N", at most 1080p) so a clip is as editable as a recording.
+const { Clips, ClipHistory, writeSuite } = require('./clips');
+const clipHistory = new ClipHistory(null);
+let replayStems = [];
+let replayTracks = [0];
+/** Separate sources in the buffer now: [{ outputId, id, key, name, type, source, audio }]. */
+let replayIsos = [];
+/** The stream guard stopped the separate sources to make room for the stream (0.24). */
+let replayIsosHeld = false;
+
+function clipsFolder() {
+  return settings.clipsFolder || path.join(app.getPath('videos'), 'Metrr Studio', 'Clips');
+}
+
+let suiteTimer = null;
+/** Tell Metrr Cut where clips go (suite.json, shared by the Metrr apps). */
+function writeSuiteSoon() {
+  clearTimeout(suiteTimer);
+  suiteTimer = setTimeout(() => {
+    try {
+      writeSuite(app.getPath('appData'), { clipsFolder: clipsFolder(), remotePort: settings.remote?.port || 4466, studioVersion: pkg.version });
+    } catch (err) {
+      trace('suite.json', String(err?.message || err));
+    }
+  }, 300);
+}
+
 async function startReplay() {
+  replayIsosHeld = false;
+  streamGuard.reset();
+  const editableOn = Boolean(settings.editableRecording);
+  replayStems = editableOn ? require('./editable-recording').EditableRecording.stemsFrom(lastEngineAudio, lastEngineCollection) : [];
+  replayTracks = [settings.recordTracks?.[0] ?? 0];
   await requireEngine().startOutput({
     id: 'replay',
     replaySeconds: settings.replay.seconds,
     encoder: encoderFor('record'),
     codec: settings.recordCodec || 'h264',
-    bitrateKbps: settings.bitrateKbps,
+    bitrateKbps: settings.replay.quality === 'stream' ? settings.streamBitrateKbps : settings.bitrateKbps,
     audioBitrateKbps: settings.audioBitrateKbps,
-    tracks: [settings.recordTracks[0] ?? 0],
+    tracks: replayTracks,
+    ...(replayStems.length ? { stems: replayStems } : {}),
+  });
+  await syncReplayIsos();
+}
+
+/** Start / stop the separate sources' buffers to match the scenes and settings. */
+let replaySyncing = Promise.resolve();
+function syncReplayIsos() {
+  replaySyncing = replaySyncing.then(async () => {
+    if (!engine) return;
+    const running = outputRunning('replay');
+    const wanted =
+      running && !replayIsosHeld && settings.editableRecording && (!settings.replay.isosOnlyWhileRecording || outputRunning('record'))
+        ? require('./editable-recording').EditableRecording.isosFrom(lastEngineCollection).slice(0, 6)
+        : [];
+    const sig = (i) => `${i.key}|${i.audio?.id || ''}`;
+    const want = new Map(wanted.map((i) => [sig(i), i]));
+    // Stop the ones no longer wanted.
+    for (const r of replayIsos.filter((x) => !want.has(sig(x)))) await engine.stopOutput(r.outputId).catch(() => {});
+    replayIsos = replayIsos.filter((x) => want.has(sig(x)));
+    const have = new Set(replayIsos.map(sig));
+    const ids = new Set(replayIsos.map((x) => x.outputId));
+    for (const iso of wanted.filter((i) => !have.has(sig(i)))) {
+      let n = 0;
+      while (ids.has(`replay-iso:${n}`)) n++;
+      const outputId = `replay-iso:${n}`;
+      try {
+        await engine.startOutput({
+          id: outputId,
+          replaySeconds: settings.replay.seconds,
+          encoder: settings.isoEncoder || encoderFor('record'),
+          bitrateKbps: settings.bitrateKbps,
+          source: JSON.stringify(iso.source),
+          ...(iso.audio ? { audioStrip: iso.audio.id, audioStripName: iso.audio.name || iso.name } : {}),
+        });
+        ids.add(outputId);
+        replayIsos.push({ ...iso, outputId });
+      } catch (err) {
+        trace('replay buffer: separate source', { name: iso.name, error: String(err?.message || err) });
+      }
+    }
+  });
+  return replaySyncing;
+}
+
+async function stopReplay() {
+  if (!engine) return null;
+  const isos = replayIsos;
+  replayIsos = [];
+  await Promise.all(isos.map((r) => engine.stopOutput(r.outputId).catch(() => null)));
+  return outputRunning('replay') ? engine.stopOutput('replay') : null;
+}
+
+/** Twitch's side of Save Clip: a stream marker, and a Twitch clip. */
+const twitchClips = {
+  async marker(description) {
+    const tok = streamInfo.loadToken();
+    if (!tok || tok.platform !== 'twitch') throw new Error('Not signed in to Twitch');
+    return streamInfo.call(async (t) => {
+      const r = await streamInfo.twitchApi(t, 'POST', '/streams/markers', { user_id: t.userId, description: String(description).slice(0, 140) });
+      return r?.data?.[0]?.id || null;
+    });
+  },
+  async clip() {
+    const tok = streamInfo.loadToken();
+    if (!tok || tok.platform !== 'twitch') throw new Error('Not signed in to Twitch');
+    if (Array.isArray(tok.scopes) && !tok.scopes.includes('clips:edit')) throw new Error('Sign in to Twitch again (Settings → Channel) to let Metrr make Twitch clips');
+    return streamInfo.call(async (t) => {
+      const r = await streamInfo.twitchApi(t, 'POST', `/clips?broadcaster_id=${encodeURIComponent(t.userId)}`);
+      const id = r?.data?.[0]?.id;
+      return id ? `https://clips.twitch.tv/${id}` : null;
+    });
+  },
+};
+
+const clips = new Clips({
+  engine: () => (engine && outputRunning('replay') ? engine : null),
+  settings: () => settings,
+  folder: clipsFolder,
+  history: clipHistory,
+  replays: () => (outputRunning('replay') ? { program: { id: 'replay', stems: replayStems, tracks: replayTracks }, isos: replayIsos.filter((r) => outputRunning(r.outputId)) } : null),
+  sceneNames: () => Object.fromEntries((lastCollection?.scenes || []).map((sc) => [sc.id, sc.name])),
+  twitch: twitchClips,
+  log: (what, details) => trace(what, details),
+  onSaved: (clip, source) => {
+    remote?.event({ op: 'clip', clip });
+    if (win && !win.isDestroyed()) win.webContents.send('clip:saved', { ...clip, source });
+  },
+});
+
+/** Save Clip with the settings' defaults for anything not given. */
+function saveClip(opts = {}) {
+  const r = settings.replay;
+  return clips.save({
+    seconds: Number.isFinite(opts.seconds) ? opts.seconds : r.clipSeconds,
+    after: Number.isFinite(opts.after) ? opts.after : r.clipAfter,
+    label: typeof opts.label === 'string' ? opts.label : '',
+    twitchMarker: typeof opts.twitchMarker === 'boolean' ? opts.twitchMarker : r.twitchMarker,
+    twitchClip: typeof opts.twitchClip === 'boolean' ? opts.twitchClip : r.twitchClip,
+    source: ['deck', 'hotkey', 'app', 'api'].includes(opts.source) ? opts.source : 'app',
   });
 }
+ipcMain.handle('clip:save', (_e, opts) => saveClip(opts && typeof opts === 'object' ? opts : {}));
+ipcMain.handle('clip:folder', () => clipsFolder());
+ipcMain.handle('clip:choose-folder', async () => {
+  const r = await dialog.showOpenDialog(win, { title: 'Where should clips go?', defaultPath: clipsFolder(), properties: ['openDirectory', 'createDirectory'] });
+  if (r.canceled || !r.filePaths[0]) return null;
+  settings.clipsFolder = r.filePaths[0];
+  writeJson('settings.json', settings);
+  writeSuiteSoon();
+  return settings.clipsFolder;
+});
+ipcMain.handle('clip:show-folder', () => {
+  const dir = clipsFolder();
+  fs.mkdirSync(dir, { recursive: true });
+  return shell.openPath(dir);
+});
 ipcMain.handle('replay:start', () => startReplay());
 
 // --- Stream watch (0.22.1) -----------------------------------------------------------------------------
@@ -1669,7 +2192,8 @@ setInterval(() => {
     const err = o.state === 'reconnecting' && o.error ? ` · ${o.error}` : '';
     return `${o.id} [${o.encoder}] ${o.state} · ${Math.round(o.kbps)} kbps${tracks} · +${o.frames - before.frames} frames, +${o.dropped - before.dropped} dropped (total ${o.dropped})${err}`;
   });
-  trace('health', `render ${(st.renderFps || 0).toFixed(1)}/${st.fps} fps, ${(st.frameMs || 0).toFixed(1)} ms, lagged ${st.laggedFrames || 0} · ${outs.join(' | ')}`);
+  const enc = encoderLoadNow.filter((d) => d.percent || d.outputs.length).map((d) => `${d.name} encode ${d.percent}%`);
+  trace('health', `render ${(st.renderFps || 0).toFixed(1)}/${st.fps} fps, ${(st.frameMs || 0).toFixed(1)} ms, lagged ${st.laggedFrames || 0} · ${outs.join(' | ')}${enc.length ? ` · ${enc.join(', ')}` : ''}`);
 }, 60000).unref?.();
 
 // --- Virtual camera (0.20, Windows 11) --------------------------------------------------------------
@@ -1695,22 +2219,28 @@ ipcMain.handle('virtualcam:install', async () => {
   return { dll, userFolder: /\\Users\\/i.test(dll) };
 });
 
-ipcMain.handle('replay:stop', () => (engine && outputRunning('replay') ? engine.stopOutput('replay') : null));
-ipcMain.handle('replay:save', async () => {
+ipcMain.handle('replay:stop', () => stopReplay());
+// Save Replay (the button, hotkey, the "replay" remote op and the Save Replay deck key) is Save
+// Clip with the settings' defaults now, so nobody's deck breaks.
+ipcMain.handle('replay:save', async (_e, source) => {
   if (!outputRunning('replay')) throw new Error('Start the replay buffer first.');
-  const file = path.join(settings.outputDir, 'Replays', `Replay ${timestamp()}.mp4`);
-  const saved = await requireEngine().saveReplay('replay', file);
-  const cutline = settings.replay.openInCutline ? openInCutline(saved) : null;
-  return { file: saved, cutline };
+  const clip = await saveClip({ source: ['deck', 'hotkey', 'app', 'api'].includes(source) ? source : 'app' });
+  const file = path.join(clip.folder, `${path.basename(clip.folder)}.mp4`);
+  const cutline = settings.replay.openInCutline ? openInCutline(file) : null;
+  return { file, folder: clip.folder, cutline, twitch: clip.twitch, notes: clip.notes };
 });
 
 /** Cutline's program: the one set in Settings, or where its installer puts it. */
 function cutlineExe() {
   let set = settings.replay.cutlinePath;
   // A picked Cutline.app means the program inside it.
-  if (set && process.platform === 'darwin' && set.endsWith('.app')) set = path.join(set, 'Contents', 'MacOS', 'Cutline');
+  if (set && process.platform === 'darwin' && set.endsWith('.app')) set = path.join(set, 'Contents', 'MacOS', path.basename(set, '.app'));
   const guesses = [
     set,
+    // Metrr Cut (Cutline's new name), then Cutline.
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'Metrr Cut', 'Metrr Cut.exe'),
+    process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'Metrr Cut', 'Metrr Cut.exe'),
+    process.platform === 'darwin' && '/Applications/Metrr Cut.app/Contents/MacOS/Metrr Cut',
     process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'Cutline', 'Cutline.exe'),
     process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'Cutline', 'Cutline.exe'),
     process.platform === 'darwin' && '/Applications/Cutline.app/Contents/MacOS/Cutline',
@@ -1720,12 +2250,12 @@ function cutlineExe() {
 }
 function openInCutline(file) {
   const exe = cutlineExe();
-  if (!exe) return 'Cutline wasn\u2019t found. Set where it is in Settings \u2192 Output.';
+  if (!exe) return 'Metrr Cut wasn\u2019t found. Set where it is in Settings \u2192 Output.';
   try {
     require('node:child_process').spawn(exe, [file], { detached: true, stdio: 'ignore' }).unref();
     return 'opened';
   } catch (err) {
-    return `Couldn\u2019t open Cutline: ${err.message}`;
+    return `Couldn\u2019t open Metrr Cut: ${err.message}`;
   }
 }
 ipcMain.handle('replay:open-cutline', (_e, file) => openInCutline(String(file)));
@@ -1749,10 +2279,10 @@ ipcMain.handle('vstream:start', async () => {
   const server = VERTICAL_SERVERS[v.service] || v.server.trim();
   const key = unseal(v.keyEnc);
   if (!server) throw new Error('Set the vertical stream server in Settings → Vertical.');
-  if (!key) throw new Error('Add the vertical stream key in Settings → Vertical.');
+  if (!key && needsKey(server)) throw new Error('Add the vertical stream key in Settings → Vertical.');
   await requireEngine().startOutput({
     id: 'stream-v',
-    url: `${server.replace(/\/+$/, '')}/${key}`,
+    ...streamTarget(server, key),
     encoder: settings.encoder,
     bitrateKbps: v.bitrateKbps || 6000,
     audioBitrateKbps: settings.audioBitrateKbps,
@@ -1822,6 +2352,7 @@ ipcMain.handle('dialog:image', async () => {
 
 // File pickers for the Phase 1d sources. `kind` picks the filters; `multi` allows several.
 const FILE_KINDS = {
+  lut: { title: 'Choose a LUT', name: '3D LUT (.cube)', extensions: ['cube'] },
   image: { title: 'Choose images', name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'] },
   media: { title: 'Choose video or audio files', name: 'Media', extensions: ['mp4', 'mkv', 'mov', 'webm', 'avi', 'flv', 'm4v', 'gif', 'mp3', 'wav', 'ogg', 'flac', 'm4a', 'aac'] },
   stinger: { title: 'Choose a stinger video', name: 'Video', extensions: ['webm', 'mov', 'mp4', 'mkv', 'avi'] },
@@ -2067,6 +2598,8 @@ app.whenReady().then(async () => {
     streamInfo: { ...defaultSettings().streamInfo, ...(saved.streamInfo || {}) },
     features: saved.features && typeof saved.features === 'object' ? saved.features : {},
     replay: { ...defaultSettings().replay, ...(saved.replay || {}) },
+    captions: { ...defaultSettings().captions, ...(saved.captions || {}) },
+    vstFolders: Array.isArray(saved.vstFolders) ? saved.vstFolders.filter((d) => typeof d === 'string').slice(0, 20) : [],
     profiles: Array.isArray(saved.profiles) && saved.profiles.length ? saved.profiles : defaultSettings().profiles,
     // People who already used Metrr before the wizard existed don't get it pushed on them.
     setupDone: saved.setupDone ?? Boolean(saved.stream),
@@ -2077,6 +2610,8 @@ app.whenReady().then(async () => {
   community.start();
   strataLink.start({ appData: app.getPath('appData'), userData: app.getPath('userData'), notify: (list) => win?.webContents.send('strata:links', list) });
   startRemote();
+  writeSuiteSoon();
+  applyCaptionsSoon();
   scheduleUpdateChecks();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -2241,17 +2776,19 @@ function startRemote() {
   const { RemoteServer } = require('./remote-server');
   remote = new RemoteServer({
     info: { app: 'Metrr Studio', version: pkg.version, api: 1 },
-    state: () => remoteState,
+    state: () => ({ ...remoteState, replayBuffer: { on: outputRunning('replay'), seconds: settings.replay.seconds }, clipsFolder: clipsFolder() }),
     log: (what, details) => trace(what, details),
     // Commands are carried out by the window, which owns the scenes and the mixer.
     handle: (cmd) =>
       new Promise((resolve, reject) => {
         if (!win || win.isDestroyed() || shuttingDown) return reject(new Error('Metrr is closing.'));
         const id = ++remoteSeq;
+        // Save Clip waits `after` seconds, then writes the files.
+        const wait = cmd?.op === 'saveClip' || cmd?.op === 'replay' ? 8000 + Math.min(60, Math.max(0, Number(cmd.after) || settings.replay.clipAfter || 0)) * 1000 + 120000 : 8000;
         const timer = setTimeout(() => {
           remoteWaiting.delete(id);
           reject(new Error('Metrr didn’t answer in time.'));
-        }, 8000);
+        }, wait);
         remoteWaiting.set(id, (reply) => {
           clearTimeout(timer);
           if (reply.ok) resolve(reply.result);
@@ -2303,6 +2840,7 @@ ipcMain.handle('remote:configure', async (_e, patch) => {
   if (r.enabled && !r.password) r.password = require('node:crypto').randomBytes(9).toString('base64url');
   writeJson('settings.json', settings);
   await remote?.configure(r);
+  writeSuiteSoon();
   sendRemoteStatus();
   return { ...remoteStatus(), password: r.password };
 });

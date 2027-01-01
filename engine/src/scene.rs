@@ -274,6 +274,12 @@ pub enum SourceDesc {
         align: String,
         #[serde(default)]
         wrap: u32,
+        /// Live captions (0.23): shows the newest caption lines instead of `text`.
+        #[serde(default)]
+        captions: bool,
+        /// Captions: how many lines.
+        #[serde(default)]
+        lines: u32,
     },
     /// One window, found by executable + title (title can change, e.g. browser tabs).
     #[serde(rename_all = "camelCase")]

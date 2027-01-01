@@ -121,8 +121,11 @@ function orderGpus(gpus, adapter) {
  */
 function encodingGpus(gpus, adapter, encoder) {
   const ordered = orderGpus(gpus, adapter);
-  const vendor = { nvenc: 0x10de, amf: 0x1002, qsv: 0x8086 }[encoder];
-  const pick = (vendor && ordered.find((g) => g.vendor_id === vendor)) || ordered[0];
+  // "nvenc:1" = the second NVIDIA GPU (0.24).
+  const [kind, n] = String(encoder || '').split(':');
+  const vendor = { nvenc: 0x10de, amf: 0x1002, qsv: 0x8086 }[kind];
+  const ofVendor = vendor ? ordered.filter((g) => g.vendor_id === vendor) : [];
+  const pick = ofVendor[Number(n) || 0] || ofVendor[0] || ordered[0];
   return pick ? [pick] : [];
 }
 

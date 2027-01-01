@@ -14,6 +14,21 @@ are never sent to the engine at all.
   `test/effects.test.js` checks it against the engine.
 - Gradient and Noise sources are a clear colour source with a generator effect first in the chain.
 
+## Keying and grading (0.23)
+
+- **Chroma key**: removes a key colour (green by default) by its distance in Cb/Cr, with a soft
+  edge and spill reduction (what's still near the key colour loses its tint). OBS's Chroma Key
+  filter comes over with its settings.
+- **Background removal**: no green screen. A 256×256 copy of the source is read back each frame
+  and run through MediaPipe Selfie Segmentation (Apache-2.0) by ONNX Runtime (MIT) on a worker
+  thread (about 6 ms on two CPU cores); the person mask, smoothed over time, cuts the source out.
+  One source used by several items is segmented once. ONNX Runtime and the model sit next to the
+  engine (`onnxruntime.dll` / `libonnxruntime.dylib`, `models/selfie_segmentation.onnx`); if
+  either is missing the effect leaves the picture alone and Metrr says why once.
+- **LUT**: a 3D `.cube` file (sizes 2–128, with `DOMAIN_MIN` / `DOMAIN_MAX`), drawn with
+  trilinear interpolation, mixed in by Amount. OBS's Apply LUT filter comes over when it uses a
+  `.cube` file.
+
 ## Custom shader
 
 Add **Shader effects → Custom shader** and write the body of:

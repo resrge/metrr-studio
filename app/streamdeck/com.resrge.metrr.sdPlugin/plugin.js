@@ -189,12 +189,14 @@ function command(cmd) {
     const id = ++seq;
     pending.set(id, resolve);
     metrr.send(JSON.stringify({ ...cmd, id }));
+    // A clip waits its "after" seconds, then writes its files.
+    const wait = cmd.op === 'saveClip' || cmd.op === 'replay' ? 10_000 + (Number(cmd.after) || 60) * 1000 + 120_000 : 10_000;
     setTimeout(() => {
       if (pending.has(id)) {
         pending.delete(id);
         resolve({ ok: false, error: 'Metrr didn’t answer' });
       }
-    }, 10_000);
+    }, wait);
   });
 }
 
@@ -253,6 +255,7 @@ function render(ctx) {
       break;
     case 'screenshot':
     case 'replay':
+    case 'saveclip':
       title = '';
       break;
     default:
@@ -295,8 +298,17 @@ async function press(ctx, action, s) {
       cmd = { op: 'screenshot' };
       break;
     case 'replay':
-      cmd = { op: 'replay' };
+      cmd = { op: 'replay', source: 'deck' };
       break;
+    case 'saveclip': {
+      // Unset fields use Metrr's own Save Clip settings.
+      cmd = { op: 'saveClip', source: 'deck', label: s.label || '' };
+      if (Number(s.seconds) > 0) cmd.seconds = Number(s.seconds);
+      if (s.after !== undefined && s.after !== '') cmd.after = Number(s.after) || 0;
+      cmd.twitchMarker = s.twitchMarker !== false;
+      cmd.twitchClip = Boolean(s.twitchClip);
+      break;
+    }
     default:
   }
   if (!cmd) return;
@@ -305,5 +317,5 @@ async function press(ctx, action, s) {
     toSD({ event: 'showAlert', context: ctx });
     return;
   }
-  if (['pad', 'screenshot', 'replay', 'transition'].includes(kind(action))) toSD({ event: 'showOk', context: ctx });
+  if (['pad', 'screenshot', 'replay', 'saveclip', 'transition'].includes(kind(action))) toSD({ event: 'showOk', context: ctx });
 }

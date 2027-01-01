@@ -1,0 +1,35 @@
+diff --git a/app/renderer/renderer.js b/app/renderer/renderer.js
+index 39f712d..6976a7f 100644
+--- a/app/renderer/renderer.js
++++ b/app/renderer/renderer.js
+@@ -3604,6 +3604,18 @@ async function runRemote(cmd) {
+       setBitrate(Number.isFinite(cmd.kbps) ? cmd.kbps : now + (Number(cmd.delta) || 0));
+       return { bitrateKbps: Number(els.brInput.value) };
+     }
++    case 'stats': {
++      // What's really going out right now (bitrateKbps in the state is the one you chose).
++      const s = await window.studio.status();
++      const live = s?.outputs?.find((o) => o.id === 'stream');
++      return {
++        streaming: Boolean(live),
++        kbps: live?.state === 'live' ? Math.round(live.kbps) : 0,
++        reconnecting: live?.state === 'reconnecting',
++        dropped: live?.dropped || 0,
++        seconds: Math.floor(live?.seconds || 0),
++      };
++    }
+     case 'screenshot':
+       return { file: await takeScreenshot() };
+     case 'replay':
+diff --git a/docs/remote-api.md b/docs/remote-api.md
+index 6fca386..b332316 100644
+--- a/docs/remote-api.md
++++ b/docs/remote-api.md
+@@ -57,6 +57,7 @@ toggles: leave it out to flip, or send `true` / `false`.
+ | `{ "op": "bitrate", "delta": 500 }` | Change the live bitrate (or `"kbps": 8000`) |
+ | `{ "op": "screenshot" }` | Save a screenshot; the answer has the file path |
+ | `{ "op": "replay" }` | Save the replay buffer (the last 15 s to 5 min) as an MP4; the answer has the file path. The buffer must be running (Replay button, or "Start the replay buffer when I go live") |
++| `{ "op": "stats" }` | Asks how the stream is doing. The answer has `streaming`, `kbps` (what is really being sent; `bitrateKbps` in the state is the bitrate you chose), `reconnecting`, `dropped` (frames) and `seconds` |
+ | `{ "op": "ping" }` | Answers `{ "op": "pong" }` |
+ 
+ Answer: `{ "op": "result", "re": <id>, "ok": true, "result": … }` or `"ok": false, "error": "…"`.

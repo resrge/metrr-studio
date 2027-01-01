@@ -104,6 +104,13 @@
     } else if (st.eventsub === 'not-your-channel') {
       parts.push(h('p', { text: 'Alerts and goals only work for your own channel.' }));
     }
+    // Kick alerts (0.24): an old sign-in without the alerts permission, or the server not answering.
+    if (k.signedIn && k.alerts === 'error' && k.alertsMessage) {
+      parts.push(
+        h('p', {}, h('b', { text: 'Kick alerts: ' }), k.alertsMessage.replace(/^Kick alerts: /, '')),
+        /again/i.test(k.alertsMessage) && /Sign in/.test(k.alertsMessage) ? h('button', { class: 'btn small primary', text: 'Sign in again', onclick: () => openSettings('info') }) : h('span'),
+      );
+    }
     if (k.state === 'error') {
       parts.push(h('p', {}, h('b', { text: 'Kick chat: ' }), k.error || 'couldn’t connect.', ' ', h('a', { href: '#', onclick: (e) => { e.preventDefault(); openSettings('alerts'); } }, 'Kick chat settings')));
     }
@@ -127,8 +134,9 @@
     gift: (e) => `${e.name} gifted ${e.amount} sub${e.amount === 1 ? '' : 's'}`,
     bits: (e) => `${e.name} cheered ${Number(e.amount).toLocaleString()} bits`,
     raid: (e) => `${e.name} raided with ${Number(e.amount).toLocaleString()} viewers`,
+    kicks: (e) => `${e.name} sent ${Number(e.amount).toLocaleString()} Kicks${e.gift ? ` (${e.gift})` : ''}`,
   };
-  const EVENT_ICON = { follow: '♥', sub: '★', resub: '★', gift: '🎁', bits: '◆', raid: '⚑' };
+  const EVENT_ICON = { follow: '♥', sub: '★', resub: '★', gift: '🎁', bits: '◆', raid: '⚑', kicks: 'K' };
   function ago(t) {
     const s = Math.max(0, Math.round((Date.now() - t) / 1000));
     if (s < 60) return 'just now';
@@ -218,6 +226,7 @@
     ['gift', 'Gift subs', '{name} {amount} {tier}'],
     ['bits', 'Bits', '{name} {amount}'],
     ['raid', 'Raid', '{name} {amount}'],
+    ['kicks', 'Kicks (Kick)', '{name} {amount}'],
   ];
   const tabBtn = h('button', { 'data-tab': 'alerts', text: 'Chat & alerts' });
   document.querySelector('#settingsTabs [data-tab="info"]').after(tabBtn);
@@ -239,7 +248,7 @@
     panel.append(
       h('div', { class: 'alert-card' },
         h('b', { text: 'Kick chat' }),
-        h('p', { class: 'field-hint', text: 'Kick chat shows in the chat panel next to Twitch, with a K or T on each message. Signed in with Kick, it uses your channel; signed in with Twitch, type your Kick channel here to read both. Sending to Kick needs the Kick sign-in.' }),
+        h('p', { class: 'field-hint', text: 'Kick chat shows in the chat panel next to Twitch, with a K or T on each message. Signed in with Kick, it uses your channel; signed in with Twitch, type your Kick channel here to read both. Sending to Kick needs the Kick sign-in. Signed in with Kick, your follows, subs, gifted subs and Kicks show as alerts too.' }),
         h('div', { class: 'field-row' },
           h('label', { class: 'field' }, h('span', { text: 'Kick channel' }), kickIn),
           h('label', { class: 'field' }, h('span', { text: 'Chatroom ID (advanced)' }), roomIn))),
@@ -263,7 +272,7 @@
           h('label', { class: 'field full' }, h('span', { text: `Words (${tokens})` }), h('input', { type: 'text', value: a.text, spellcheck: 'false', oninput: (e) => { a.text = e.target.value; save(); } })),
           h('div', { class: 'field-row three' },
             h('label', { class: 'field' }, h('span', { text: 'Seconds on screen' }), num('duration', 2, 30)),
-            ['gift', 'bits', 'raid'].includes(type) ? h('label', { class: 'field' }, h('span', { text: type === 'bits' ? 'Only from (bits)' : type === 'gift' ? 'Only from (subs)' : 'Only from (viewers)' }), num('min', 0, 100000)) : h('span'),
+            ['gift', 'bits', 'raid', 'kicks'].includes(type) ? h('label', { class: 'field' }, h('span', { text: { bits: 'Only from (bits)', gift: 'Only from (subs)', kicks: 'Only from (Kicks)' }[type] || 'Only from (viewers)' }), num('min', 0, 100000)) : h('span'),
             h('label', { class: 'field' }, h('span', { text: 'Sound volume %' }), h('input', { type: 'number', min: 0, max: 100, value: Math.round(a.volume * 100), oninput: (e) => { a.volume = Math.max(0, Math.min(100, Number(e.target.value) || 0)) / 100; save(); } }))),
           h('div', { class: 'field full' }, h('span', { text: 'Sound' }), fileRow('sound', 'sound', 'No sound')),
           h('div', { class: 'field full' }, h('span', { text: 'Image, GIF or video' }), fileRow('image', 'alertImage', 'Words only')),
@@ -277,7 +286,7 @@
       h('div', { class: 'alert-card' },
         h('b', { text: 'Subathon: time each event adds' }),
         h('div', { class: 'field-row three' },
-          ...[['sub', 'Sub (per tier, s)'], ['gift', 'Gift sub (each, s)'], ['bits100', 'Per 100 bits (s)'], ['follow', 'Follow (s)'], ['raid', 'Raid (s)'], ['capHours', 'Stop at (hours, 0 = no cap)']].map(([k, label]) =>
+          ...[['sub', 'Sub (per tier, s)'], ['gift', 'Gift sub (each, s)'], ['bits100', 'Per 100 bits or Kicks (s)'], ['follow', 'Follow (s)'], ['raid', 'Raid (s)'], ['capHours', 'Stop at (hours, 0 = no cap)']].map(([k, label]) =>
             h('label', { class: 'field' }, h('span', { text: label }), h('input', { type: 'number', min: 0, max: 36000, value: cfg.subathon[k], oninput: (e) => { cfg.subathon[k] = Number(e.target.value); save(); } })))),
       ),
     );
@@ -360,7 +369,14 @@
           field('Goal', number('target', src, 1, 10000000)),
           h('div', { class: 'field prop-note', 'data-live': 'goal' }),
         );
-      } else if (src.widget === 'subathon') {
+      } else if (src.widget === 'subathon' || src.widget === 'strata-subathon') {
+        if (src.widget === 'strata-subathon') {
+          grid.append(
+            h('p', { class: 'field full prop-note', text: 'Designed in Strata — change the goals, layout or style there (File → Subathon Graphic) and it updates here.' }),
+            field('Count', select('countFrom', src, [['newSubs', 'New subs this stream'], ['subs', 'Subscribers (total)'], ['bits', 'Bits this stream'], ['follows', 'New follows this stream'], ['followers', 'Followers (total)'], ['strata', 'The number set in Strata']]), 'wide'),
+            field('Add to the count', number('countStart', src, 0, 10000000)),
+          );
+        }
         const hours = h('input', { type: 'number', min: 0, max: 72, step: 0.25, value: 4 });
         const addMin = h('input', { type: 'number', min: -600, max: 600, step: 1, value: 10 });
         grid.append(

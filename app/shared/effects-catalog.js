@@ -38,6 +38,21 @@
         r('Hue', 0, -180, 180, 1, { unit: '°' }), r('Opacity', 1, 0, 1, 0.01), r('Hue cycle', 0, 0, 360, 1, { unit: '°/s', hint: 'Keeps turning the hue: a slow rainbow shift.' }),
       ],
     },
+    // --- Keying and grading (0.23, always available) ---------------------------------------------
+    chromakey: {
+      family: null, name: 'Chroma key', desc: 'Green (or blue) screen: removes the key colour, and the colour it spills onto you.',
+      params: [r('Similarity', 0.4, 0, 1, 0.005, { hint: 'How close to the key colour gets removed.' }), r('Smoothness', 0.08, 0, 1, 0.005, { hint: 'How soft the edge is.' }), r('Spill reduction', 0.1, 0, 1, 0.005, { hint: 'Takes the green tint off edges and hair.' })],
+      colors: [c('Key colour', '#00ff00')],
+    },
+    bgremove: {
+      family: null, name: 'Background removal', desc: 'Cuts you out of a camera without a green screen. Worked out on this PC; no service involved.',
+      params: [r('Threshold', 0.5, 0.05, 0.95, 0.01, { hint: 'Higher keeps less of the background.' }), r('Softness', 0.15, 0.01, 0.5, 0.01, { hint: 'How soft the edge is.' })],
+    },
+    lut: {
+      family: null, name: 'LUT', desc: 'A colour grade from a 3D LUT file (.cube), the kind DaVinci Resolve, Premiere and camera makers use.',
+      params: [r('Amount', 1, 0, 1, 0.01)],
+      lutFile: true,
+    },
     // --- Shader effects --------------------------------------------------------------------------
     rainbow: { family: 'shaders', name: 'Rainbow', desc: 'Moving rainbow bands over the picture.', params: [r('Strength', 0.5, 0, 1, 0.01), r('Speed', 0.3, -3, 3, 0.01), r('Bands', 1.5, 0.2, 8, 0.1), r('Angle', 30, 0, 360, 1, { unit: '°' })] },
     wobble: { family: 'shaders', name: 'Wobble', desc: 'A wavy, underwater wobble.', params: [r('Amount', 6, 0, 60, 0.5, { unit: 'px' }), r('Speed', 1, 0, 10, 0.1), r('Waves', 3, 0.5, 20, 0.5)] },
@@ -119,7 +134,8 @@
 
   /** Order and grouping of the Add effect menu. */
   const MENU = [
-    ['Colour', ['color']],
+    ['Colour', ['color', 'lut']],
+    ['Keying', ['chromakey', 'bgremove']],
     ['Masks', ['mask']],
     ['Stroke, glow & shadow', ['stroke', 'glow', 'shadow']],
     ['Blur & pixelate', ['blur', 'tiltshift', 'motion', 'zoomblur', 'pixelate']],
@@ -139,6 +155,7 @@
     if (def.code) fx.code = def.code;
     if (def.maskSource) fx.mask = '';
     if (def.adjust) fx.adjust = ADJUST.map((x) => x.def);
+    if (def.lutFile) fx.file = '';
     return fx;
   }
 
@@ -175,6 +192,11 @@
       }
       if (def.maskSource) e.mask = String(fx.mask || '');
       if (fx.kind === 'custom') e.code = String(fx.code || '').slice(0, 20000);
+      if (def.lutFile) {
+        // No file yet: nothing to do.
+        if (!fx.file) continue;
+        e.file = String(fx.file).slice(0, 1000);
+      }
       out.push(e);
     }
     return out;

@@ -16,7 +16,7 @@
     toggle.classList.toggle('active', replayState === 'on');
     toggle.disabled = !state.ready || replayState === 'starting';
     toggle.textContent = replayState === 'on' ? 'Replay on' : 'Replay';
-    toggle.title = replayState === 'on' ? `Keeping the last ${state.settings?.replay?.seconds || 30} s. Click to stop.` : 'Keep the last seconds in memory, ready to save';
+    toggle.title = replayState === 'on' ? `Keeping the last ${state.settings?.replay?.seconds || 120} s. Click to stop.` : 'Keep the last minutes on disk, ready to save as a clip';
     saveBtn.hidden = replayState !== 'on';
     saveBtn.disabled = saving;
   }
@@ -39,29 +39,51 @@
     draw();
   });
 
-  /** Save the replay (button, hotkey, Stream Deck, remote API). Resolves with the file. */
-  window.saveReplay = async () => {
+  // The stream comes first (0.24): main stopped the buffer's separate sources, or the buffer, because
+  // the stream's encoder was flat out.
+  window.studio.onEncoderGuard?.((g) => {
+    if (g.action === 'stop-replay') {
+      replayState = 'off';
+      draw();
+    }
+    showMessage(g.message, 'error');
+  });
+
+  /** Save Clip (button, hotkey, Stream Deck, remote API): the last seconds as an editable clip
+   *  folder that Metrr Cut picks up. Resolves with the clip's video file. */
+  window.saveReplay = async (source = 'app') => {
     if (saving) return null;
     if (replayState !== 'on') {
-      showMessage('Start the replay buffer first (the Replay button).', 'error');
-      return null;
+      showMessage('Replay buffer is off. Turn it on with the Replay button (or Settings → Output → Replay buffer).', 'error');
+      throw new Error('Replay buffer is off');
     }
     saving = true;
     draw();
     try {
-      const { file, cutline } = await window.studio.replaySave();
+      const { file, folder, cutline, twitch, notes } = await window.studio.replaySave(source);
       state.lastFile = file;
       renderControls();
-      showMessage(cutline && cutline !== 'opened' ? `Replay saved: ${baseName(file)}. ${cutline}` : `Replay saved: ${baseName(file)}${cutline === 'opened' ? ' (opening in Cutline)' : ''}`);
+      const extra = [];
+      if (twitch?.markerId) extra.push('Twitch marker added');
+      if (twitch?.clipUrl) extra.push('Twitch clip made');
+      if (cutline === 'opened') extra.push('opening in Metrr Cut');
+      showMessage(`Clip saved: ${baseName(folder)}${extra.length ? ` (${extra.join(', ')})` : ''}`, 'ok');
+      // Twitch said no (offline, not signed in…): the clip itself is saved; say why once.
+      const why = [twitch?.markerError && `Twitch marker: ${twitch.markerError}`, twitch?.clipError && `Twitch clip: ${twitch.clipError}`, cutline && cutline !== 'opened' && cutline, ...(notes || [])].filter(Boolean);
+      if (why.length) showMessage(why.join(' · '));
       return file;
     } catch (err) {
-      showMessage(`Couldn't save the replay: ${cleanError(err)}`, 'error');
+      showMessage(`Couldn't save the clip: ${cleanError(err)}`, 'error');
       throw err;
     } finally {
       saving = false;
       draw();
     }
   };
+  // Clips saved from a Stream Deck or the remote API: say so here too.
+  window.studio.onClipSaved?.((clip) => {
+    if (!saving && (clip.source === 'deck' || clip.source === 'api')) showMessage(`Clip saved: ${baseName(clip.folder)}`, 'ok');
+  });
   saveBtn.addEventListener('click', () => window.saveReplay().catch(() => {}));
 
   // the engine's view (it may have stopped on its own, or been started by Go Live)
@@ -133,8 +155,29 @@
   let cutlinePath = '';
   window.fillReplaySettings = (s) => {
     const r = s.replay || {};
-    $('sReplaySeconds').value = String(r.seconds || 30);
-    if (!$('sReplaySeconds').value) $('sReplaySeconds').value = '30';
+    $('sReplaySeconds').value = String(r.seconds || 120);
+    if (!$('sReplaySeconds').value) $('sReplaySeconds').value = '120';
+    $('sReplayQuality').value = r.quality === 'stream' ? 'stream' : 'high';
+    $('sClipSeconds').value = String(r.clipSeconds || 30);
+    if (!$('sClipSeconds').value) $('sClipSeconds').value = '30';
+    $('sClipAfter').value = String(r.clipAfter || 0);
+    if (!$('sClipAfter').value) $('sClipAfter').value = '0';
+    $('sClipMarker').checked = r.twitchMarker !== false;
+    $('sClipTwitch').checked = Boolean(r.twitchClip);
+    $('sReplayIsosRec').checked = Boolean(r.isosOnlyWhileRecording);
+    const cap = s.captions || {};
+    $('sCapOn').checked = Boolean(cap.enabled);
+    $('sCapStream').checked = cap.toStream !== false;
+    $('sCapSrt').checked = cap.srt !== false;
+    $('sCapHidden').value = cap.hidden || '';
+    const strips = (state.collection?.audio || []).filter((a) => a.kind === 'input');
+    $('sCapStrip').innerHTML = '<option value="">The first microphone</option>' + strips.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.name || a.device || 'Input')}</option>`).join('');
+    $('sCapStrip').value = strips.some((a) => a.id === cap.strip) ? cap.strip : '';
+    captionsStatus();
+    window.studio.clipFolder().then((f) => {
+      $('sClipsFolder').textContent = f;
+      $('sClipsFolder').title = f;
+    });
     $('sReplayAuto').checked = Boolean(r.autoStart);
     $('sReplayCutline').checked = Boolean(r.openInCutline);
     replayKey = r.hotkey || '';
@@ -146,14 +189,48 @@
   };
   window.replaySettingsPatch = () => ({
     replay: {
-      seconds: Number($('sReplaySeconds').value) || 30,
+      seconds: Number($('sReplaySeconds').value) || 120,
+      quality: $('sReplayQuality').value,
+      clipSeconds: Number($('sClipSeconds').value) || 30,
+      clipAfter: Number($('sClipAfter').value) || 0,
+      twitchMarker: $('sClipMarker').checked,
+      twitchClip: $('sClipTwitch').checked,
+      isosOnlyWhileRecording: $('sReplayIsosRec').checked,
       autoStart: $('sReplayAuto').checked,
       openInCutline: $('sReplayCutline').checked,
       hotkey: replayKey,
       cutlinePath,
     },
     destinations: destinationsPatch(),
+    captions: { enabled: $('sCapOn').checked, strip: $('sCapStrip').value, toStream: $('sCapStream').checked, srt: $('sCapSrt').checked, hidden: $('sCapHidden').value },
   });
+
+  // --- Live captions: the speech model is downloaded the first time they're turned on -------------
+  async function captionsStatus() {
+    const st = await window.studio.captionsStatus();
+    $('sCapStatus').textContent = st.ready ? 'Speech model ready.' : st.downloading ? 'Downloading the speech model…' : 'The speech model downloads when you turn captions on (about 120 MB to download, 45 MB kept).';
+  }
+  $('sCapOn').addEventListener('change', async () => {
+    if (!$('sCapOn').checked) return;
+    const st = await window.studio.captionsStatus();
+    if (st.ready) return;
+    $('sCapStatus').textContent = 'Downloading the speech model…';
+    try {
+      await window.studio.captionsDownload();
+      showMessage('Live captions are ready. Add Sources → + → Live captions to show them.', 'ok');
+    } catch (err) {
+      $('sCapOn').checked = false;
+      showMessage(`Couldn't get the captions model: ${cleanError(err)}`, 'error');
+    }
+    captionsStatus();
+  });
+  window.studio.onCaptionsProgress((st) => {
+    if (st.state === 'downloading') $('sCapStatus').textContent = `Downloading the speech model… ${st.percent != null ? `${st.percent}%` : `${st.mb} MB`}`;
+    else if (st.state === 'unpacking') $('sCapStatus').textContent = 'Unpacking the speech model…';
+    else if (st.state === 'ready') $('sCapStatus').textContent = 'Speech model ready.';
+    else if (st.state === 'error') $('sCapStatus').textContent = st.error;
+  });
+  window.studio.onCaptionsError((err) => showMessage(err, 'error'));
   $('sReplayKey').addEventListener('keydown', (e) => {
     e.preventDefault();
     e.stopPropagation();
@@ -167,6 +244,14 @@
     replayKey = accel;
     $('sReplayKey').value = keyLabel(accel);
   });
+  $('sClipsChange').addEventListener('click', async () => {
+    const f = await window.studio.chooseClipFolder();
+    if (f) {
+      $('sClipsFolder').textContent = f;
+      $('sClipsFolder').title = f;
+    }
+  });
+  $('sClipsShow').addEventListener('click', () => window.studio.showClipFolder());
   $('sCutlineChange').addEventListener('click', async () => {
     const [f] = (await window.studio.pickFiles('cutline', false)) || [];
     if (f) {

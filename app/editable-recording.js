@@ -4,7 +4,8 @@
 // Everything goes in one folder:
 //   Recording <time>.mp4      the normal recording, plus one extra audio track per mixer strip
 //   sources/<name>.mkv        live sources you ticked "Record on its own" (camera, gameplay…),
-//                             each at its own size, frame-aligned with the recording
+//                             each at its own size, frame-aligned with the recording, with the
+//                             sound of one mixer strip ("Sound in its own file"; kept while muted)
 //   assets/                   images and text files your scenes showed
 //   project.metrr.json        the timeline: which scene was live, where every source was and
 //                             when it showed, volumes and mutes, and how the files line up
@@ -94,7 +95,7 @@ class EditableRecording {
         const key = JSON.stringify(item.source);
         if (keys.has(key)) continue;
         keys.add(key);
-        out.push({ id: item.id, key, name: item.name || item.source.type, type: item.source.type, source: item.source });
+        out.push({ id: item.id, key, name: item.name || item.source.type, type: item.source.type, source: item.source, audio: item.isoAudio && item.isoAudio.id ? { id: String(item.isoAudio.id), name: String(item.isoAudio.name || '') } : null });
       }
     }
     return out;
@@ -141,6 +142,8 @@ class EditableRecording {
           source: JSON.stringify(iso.source),
           // Only while it's on the program (its scene is live): less for the encoder to do.
           onlyLive: this.settings.editableOnlyLive !== false,
+          // Its own sound (Sound in its own file), kept even while that strip is muted.
+          ...(iso.audio ? { audioStrip: iso.audio.id, audioStripName: iso.audio.name || iso.name } : {}),
         });
         this.isos.push({ ...iso, outputId: id, file, onlyLive: this.settings.editableOnlyLive !== false });
       } catch (err) {
@@ -218,6 +221,7 @@ class EditableRecording {
     const project = {
       format: FORMAT,
       version: 1,
+      kind: 'recording',
       app: 'Metrr Studio',
       created: new Date(this.startedAt).toISOString(),
       canvas: { width: status?.canvasWidth || this.settings.canvasWidth, height: status?.canvasHeight || this.settings.canvasHeight, fps },
@@ -245,6 +249,9 @@ class EditableRecording {
           offsetFrames,
           offsetSeconds: Number((offsetFrames / fps).toFixed(4)),
           onlyLive: Boolean(iso.onlyLive),
+          // The mixer strip whose sound is in this file (also on the program's stem of the same
+          // id): an editor plays one or the other, not both. Absent: the file is video only.
+          ...(iso.audio ? { audioStrip: iso.audio.id, audioName: iso.audio.name } : {}),
           frames: Math.max(o?.frames || 0, elapsedFrames - 1 - Math.max(0, offsetFrames)),
         };
       }),

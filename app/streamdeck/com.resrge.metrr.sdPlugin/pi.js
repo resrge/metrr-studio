@@ -96,6 +96,20 @@ function check(label, key, hint) {
   return row;
 }
 
+function text(label, key, placeholder) {
+  const row = document.createElement('div');
+  row.className = 'row';
+  const l = document.createElement('label');
+  l.textContent = label;
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.placeholder = placeholder;
+  input.value = settings[key] || '';
+  input.addEventListener('change', () => save({ [key]: input.value.trim().slice(0, 120) }));
+  row.append(l, input);
+  return row;
+}
+
 function render() {
   const { link, state } = latest;
   const status = $('status');
@@ -136,6 +150,25 @@ function render() {
     case 'screenshot':
       f.innerHTML = '<div class="hint">Saves a screenshot of what’s live to your recordings folder.</div>';
       break;
+    case 'replay':
+      f.innerHTML = '<div class="hint">Saves a clip with Metrr’s Save Clip settings (Settings → Output). Use the Save Clip key to set them per key.</div>';
+      break;
+    case 'saveclip': {
+      if (settings.twitchMarker === undefined) save({ twitchMarker: true });
+      const secs = [15, 30, 60, 120, 300].map((v) => ({ value: String(v), label: v < 60 ? `${v} seconds` : v === 60 ? '1 minute' : `${v / 60} minutes` }));
+      f.append(select('Last', 'seconds', secs, 'As set in Metrr'));
+      f.append(select('After', 'after', [0, 5, 10, 15, 30].map((v) => ({ value: String(v), label: v ? `${v} seconds` : 'Nothing' })), 'As set in Metrr'));
+      f.append(text('Label', 'label', 'Optional, e.g. "clutch"'));
+      f.append(check('Twitch', 'twitchMarker', 'add a stream marker'));
+      f.append(check('', 'twitchClip', 'make a Twitch clip'));
+      if (state.replayBuffer && !state.replayBuffer.on) {
+        const w = document.createElement('div');
+        w.className = 'hint';
+        w.textContent = 'The replay buffer is off: turn it on in Metrr (the Replay button).';
+        f.append(w);
+      }
+      break;
+    }
     default:
   }
 }

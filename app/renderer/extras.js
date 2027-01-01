@@ -222,9 +222,31 @@ function paramsPanel(def, holder, onChange) {
       panel.appendChild(sub);
     }
     if (holder.kind === 'custom') panel.appendChild(codeEditor(holder, onChange));
+    if (def.lutFile) panel.appendChild(lutPicker(holder, onChange));
   };
   build();
   return panel;
+}
+
+/** LUT effect: the .cube file. */
+function lutPicker(fx, onChange) {
+  const box = document.createElement('div');
+  box.className = 'fx-sub';
+  box.innerHTML = '<div class="fxp fxp-select"><span class="fxp-name">File</span><span class="fx-lut-name"></span><button class="btn small">Choose…</button></div>';
+  const name = box.querySelector('.fx-lut-name');
+  const show = () => {
+    name.textContent = fx.file ? baseName(fx.file) : 'No LUT chosen';
+    name.title = fx.file || '';
+  };
+  show();
+  box.querySelector('button').addEventListener('click', async () => {
+    const [f] = (await window.studio.pickFiles('lut', false)) || [];
+    if (!f) return;
+    fx.file = f;
+    show();
+    onChange(true);
+  });
+  return box;
 }
 
 function maskSourcePicker(fx, onChange) {

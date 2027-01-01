@@ -245,6 +245,54 @@ fn fx_invert(v: VOut) -> @location(0) vec4<f32> {
     let c = S(v.uv);
     return vec4<f32>(mix(c.rgb, 1.0 - c.rgb, P(0)), c.a);
 }
+// ---- Keying and grading (0.23) -----------------------------------------------------------------
+// Chroma key (green / blue screen). p0 similarity, p1 smoothness, p2 spill reduction, c0 key colour.
+fn chroma_uv(c: vec3<f32>) -> vec2<f32> {
+    return vec2<f32>(-0.1146 * c.r - 0.3854 * c.g + 0.5 * c.b, 0.5 * c.r - 0.4542 * c.g - 0.0458 * c.b);
+}
+@fragment
+fn fx_chromakey(v: VOut) -> @location(0) vec4<f32> {
+    let c = S(v.uv);
+    let d = distance(chroma_uv(c.rgb), chroma_uv(C(0).rgb));
+    let a = clamp((d - P(0)) / max(P(1), 0.0001), 0.0, 1.0);
+    // Spill: what's still close to the key colour loses its colour cast.
+    let spill = pow(clamp(d / max(P(2), 0.0001), 0.0, 1.0), 1.5);
+    let rgb = mix(vec3<f32>(luma(c.rgb)), c.rgb, spill);
+    return vec4<f32>(rgb, c.a * a);
+}
+// LUT (.cube): aux holds N slices of N×N side by side; p0 amount, p15 N.
+fn lut_at(rgb: vec3<f32>, n: f32) -> vec3<f32> {
+    let q = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * (n - 1.0);
+    let b0 = floor(q.b);
+    let b1 = min(b0 + 1.0, n - 1.0);
+    let x = q.r + 0.5;
+    let y = (q.g + 0.5) / n;
+    let lo = A(vec2<f32>((b0 * n + x) / (n * n), y)).rgb;
+    let hi = A(vec2<f32>((b1 * n + x) / (n * n), y)).rgb;
+    return mix(lo, hi, q.b - b0);
+}
+@fragment
+fn fx_lut(v: VOut) -> @location(0) vec4<f32> {
+    let c = S(v.uv);
+    let n = P(15);
+    if (n < 2.0) {
+        return c;
+    }
+    return vec4<f32>(mix(c.rgb, lut_at(c.rgb, n), P(0)), c.a);
+}
+// Background removal: the small copy for the segmenter (opaque RGB).
+@fragment
+fn fx_segprep(v: VOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(S(v.uv).rgb, 1.0);
+}
+// ...and the cut-out: aux is the person mask. p0 threshold, p1 softness.
+@fragment
+fn fx_bgremove(v: VOut) -> @location(0) vec4<f32> {
+    let c = S(v.uv);
+    let m = A(v.uv).r;
+    let s = max(P(1), 0.001);
+    return vec4<f32>(c.rgb, c.a * smoothstep(P(0) - s, P(0) + s, m));
+}
 // p0 amount
 @fragment
 fn fx_sepia(v: VOut) -> @location(0) vec4<f32> {

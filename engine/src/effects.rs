@@ -29,11 +29,13 @@ pub struct EffectDesc {
     pub code: String,
     /// Mask "colour-correct inside": brightness, contrast, saturation, hue°.
     pub adjust: Vec<f32>,
+    /// LUT: the .cube file.
+    pub file: String,
 }
 
 impl Default for EffectDesc {
     fn default() -> Self {
-        Self { kind: String::new(), enabled: true, p: Vec::new(), c: Vec::new(), mask: String::new(), code: String::new(), adjust: Vec::new() }
+        Self { kind: String::new(), enabled: true, p: Vec::new(), c: Vec::new(), mask: String::new(), code: String::new(), adjust: Vec::new(), file: String::new() }
     }
 }
 
@@ -68,6 +70,10 @@ enum Src {
     Tmp(usize),
     /// The mask item's own texture.
     Mask,
+    /// The LUT effect's table (its .cube as a strip of slices).
+    Lut,
+    /// Background removal: the newest person mask for this source.
+    Seg,
 }
 
 /// Where a pass writes.
@@ -105,6 +111,11 @@ fn passes_for(kind: &str) -> Option<Vec<Pass>> {
     };
     Some(match kind {
         "color" => one("fx_color"),
+        "chromakey" => one("fx_chromakey"),
+        "lut" => vec![Pass { entry: "fx_lut".into(), input: Src::Cur, aux: Src::Lut, out: Dst::Next, mode: 0.0 }],
+        // Background removal: a small copy of the picture goes to the segmenter (fx_segprep, read
+        // back after the frame), and the newest mask cuts the picture out.
+        "bgremove" => vec![Pass { entry: "fx_bgremove".into(), input: Src::Cur, aux: Src::Seg, out: Dst::Next, mode: 0.0 }],
         "rainbow" | "wobble" | "scanlines" | "chroma" | "glitch" | "kaleido" | "swirl" | "ripple" | "neon" | "invert" | "sepia" | "thermal"
         | "nightvision" | "vignette" | "fisheye" | "shake" | "motion" | "zoomblur" | "pixelate" | "stroke" | "crt" | "vhs" | "matrix"
         | "posterize" | "dither" | "ntsc" | "interlace" | "displace" => one(&format!("fx_{kind}")),
@@ -188,6 +199,74 @@ pub struct FxJob<'a> {
     pub radius: f32,
 }
 
+/// A .cube LUT as a texture: N slices of N×N side by side (blue picks the slice).
+struct Lut {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    size: u32,
+}
+
+/// Read a .cube file (Adobe / Resolve 3D LUT) into RGBA bytes laid out as N slices of N×N.
+fn parse_cube(text: &str) -> Result<(u32, Vec<u8>), String> {
+    let mut size = 0usize;
+    let (mut lo, mut hi) = ([0.0f32; 3], [1.0f32; 3]);
+    let mut values: Vec<[f32; 3]> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let head = parts.next().unwrap_or("");
+        let nums = |p: std::str::SplitWhitespace<'_>| -> Vec<f32> { p.filter_map(|v| v.parse().ok()).collect() };
+        match head {
+            "LUT_3D_SIZE" => size = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            "LUT_1D_SIZE" => return Err("1D LUTs aren't supported; use a 3D .cube".into()),
+            "DOMAIN_MIN" => lo.copy_from_slice(&nums(parts).get(..3).ok_or("Bad DOMAIN_MIN")?.to_vec()),
+            "DOMAIN_MAX" => hi.copy_from_slice(&nums(parts).get(..3).ok_or("Bad DOMAIN_MAX")?.to_vec()),
+            "TITLE" | "LUT_3D_INPUT_RANGE" => {}
+            _ => {
+                if let (Ok(r), Some(g), Some(b)) = (head.parse::<f32>(), parts.next().and_then(|v| v.parse::<f32>().ok()), parts.next().and_then(|v| v.parse::<f32>().ok())) {
+                    values.push([r, g, b]);
+                }
+            }
+        }
+    }
+    if !(2..=128).contains(&size) {
+        return Err("Not a 3D .cube LUT (no LUT_3D_SIZE between 2 and 128)".into());
+    }
+    if values.len() < size * size * size {
+        return Err(format!("The .cube has {} entries; a {size}³ LUT needs {}", values.len(), size * size * size));
+    }
+    let n = size;
+    let mut out = vec![255u8; n * n * n * 4];
+    // .cube order: red changes fastest, then green, then blue. Texture: x = b·N + r, y = g.
+    for b in 0..n {
+        for g in 0..n {
+            for r in 0..n {
+                let v = values[r + g * n + b * n * n];
+                let i = ((g * n * n) + b * n + r) * 4;
+                for c in 0..3 {
+                    let t = ((v[c] - lo[c]) / (hi[c] - lo[c]).max(1e-6)).clamp(0.0, 1.0);
+                    out[i + c] = (t * 255.0).round() as u8;
+                }
+            }
+        }
+    }
+    Ok((n as u32, out))
+}
+
+/// Background removal for one source: its mask texture, and the readback of its small copy.
+struct Seg {
+    mask_tex: wgpu::Texture,
+    mask_view: wgpu::TextureView,
+    staging: wgpu::Buffer,
+    /// 0 idle, 1 copy submitted (waiting to map), 2 mapped and ready to read.
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    shared: std::sync::Arc<crate::segment::SegShared>,
+    used: u64,
+}
+
 pub struct Effects {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -204,6 +283,12 @@ pub struct Effects {
     frame: u64,
     /// Errors from custom shaders, by code, for the UI.
     pub errors: HashMap<String, String>,
+    /// LUTs by file path (None: couldn't be read; see `errors`).
+    luts: HashMap<String, Option<Lut>>,
+    /// Background removal, per source texture.
+    segs: HashMap<wgpu::Texture, Seg>,
+    /// This frame's small copies to read back: (working texture, source texture).
+    seg_reads: Vec<(usize, wgpu::Texture)>,
 }
 
 impl Effects {
@@ -270,6 +355,121 @@ impl Effects {
             pool: Vec::new(),
             frame: 0,
             errors: HashMap::new(),
+            luts: HashMap::new(),
+            segs: HashMap::new(),
+            seg_reads: Vec::new(),
+        }
+    }
+
+    /// The LUT for `path`, loaded the first time it's used.
+    fn lut(&mut self, path: &str) -> Option<(wgpu::TextureView, u32)> {
+        if !self.luts.contains_key(path) {
+            let loaded = std::fs::read_to_string(path).map_err(|e| format!("Couldn't read the LUT: {e}")).and_then(|t| parse_cube(&t));
+            let lut = match loaded {
+                Ok((n, bytes)) => {
+                    let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("lut"),
+                        size: wgpu::Extent3d { width: n * n, height: n, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    });
+                    self.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                        &bytes,
+                        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(n * n * 4), rows_per_image: Some(n) },
+                        wgpu::Extent3d { width: n * n, height: n, depth_or_array_layers: 1 },
+                    );
+                    let view = texture.create_view(&Default::default());
+                    self.errors.remove(path);
+                    Some(Lut { _texture: texture, view, size: n })
+                }
+                Err(e) => {
+                    self.errors.insert(path.to_string(), e);
+                    None
+                }
+            };
+            self.luts.insert(path.to_string(), lut);
+        }
+        self.luts.get(path).and_then(|l| l.as_ref()).map(|l| (l.view.clone(), l.size))
+    }
+
+    /// Forget a LUT so it's read again (the file changed).
+    #[allow(dead_code)]
+    pub fn reload_lut(&mut self, path: &str) {
+        self.luts.remove(path);
+    }
+
+    /// Background removal state for a source (made the first time).
+    fn seg(&mut self, source: &wgpu::Texture) -> &mut Seg {
+        let frame = self.frame;
+        if !self.segs.contains_key(source) {
+            let n = crate::segment::SIZE;
+            let mask_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("seg-mask"),
+                size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            // Until the first mask arrives, keep the whole picture.
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &mask_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &vec![255u8; (n * n) as usize],
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(n), rows_per_image: Some(n) },
+                wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 },
+            );
+            let mask_view = mask_tex.create_view(&Default::default());
+            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("seg-readback"),
+                size: u64::from(n * n * 4),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            self.segs.insert(
+                source.clone(),
+                Seg { mask_tex, mask_view, staging, state: Default::default(), shared: Default::default(), used: frame },
+            );
+        }
+        let s = self.segs.get_mut(source).expect("just made");
+        s.used = frame;
+        s
+    }
+
+    /// Background removal, start of a frame: hand finished readbacks to the segmenter and upload
+    /// new masks.
+    fn seg_frame(&mut self) {
+        use std::sync::atomic::Ordering;
+        let frame = self.frame;
+        // Sources gone for a few seconds: drop their state.
+        self.segs.retain(|_, s| frame - s.used < 300 || s.state.load(Ordering::Acquire) == 1);
+        if self.segs.is_empty() {
+            return;
+        }
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let n = crate::segment::SIZE;
+        for s in self.segs.values() {
+            if s.state.load(Ordering::Acquire) == 2 {
+                let bytes = s.staging.slice(..).get_mapped_range().map(|v| v.to_vec()).unwrap_or_default();
+                s.staging.unmap();
+                s.state.store(0, Ordering::Release);
+                crate::segment::submit(bytes, s.shared.clone());
+            }
+            let fresh = s.shared.mask.lock().ok().and_then(|mut m| m.take());
+            if let Some(mask) = fresh {
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo { texture: &s.mask_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    &mask,
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(n), rows_per_image: Some(n) },
+                    wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 },
+                );
+            }
         }
     }
 
@@ -344,7 +544,7 @@ impl Effects {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
@@ -374,6 +574,8 @@ impl Effects {
     /// Run every job's effects. Returns one result per job (None: nothing to do or not possible).
     pub fn run(&mut self, jobs: &[FxJob<'_>], time: f32) -> Vec<Option<FxResult>> {
         let mut out = Vec::with_capacity(jobs.len());
+        self.seg_frame();
+        self.seg_reads.clear();
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("effects") });
         let mut uniforms: Vec<Uniforms> = Vec::new();
         // (pipeline, input view, aux view, output view, uniform slot)
@@ -425,7 +627,26 @@ impl Effects {
             pass.set_bind_group(0, &bg, &[(*slot as u64 * UNIFORM_STRIDE) as u32]);
             pass.draw(0..3, 0..1);
         }
+        // Background removal: copy each small picture out, to map once the GPU is done.
+        let n = crate::segment::SIZE;
+        let reads = std::mem::take(&mut self.seg_reads);
+        for (tex, source) in &reads {
+            let Some(s) = self.segs.get(source) else { continue };
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo { texture: &self.pool[*tex]._texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyBufferInfo { buffer: &s.staging, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(n * 4), rows_per_image: Some(n) } },
+                wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 },
+            );
+        }
         self.queue.submit(Some(encoder.finish()));
+        for (tex, source) in reads {
+            self.pool[tex].busy = false;
+            let Some(s) = self.segs.get(&source) else { continue };
+            let state = s.state.clone();
+            s.staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                state.store(if r.is_ok() { 2 } else { 0 }, std::sync::atomic::Ordering::Release);
+            });
+        }
         out
     }
 
@@ -504,6 +725,36 @@ impl Effects {
                 u.p[4] = q(1);
                 u.p[5] = q(3).max(0.01);
             }
+            // LUT: the table, and its size in p[15] (no table: the effect is skipped).
+            let mut lut_view: Option<wgpu::TextureView> = None;
+            if e.kind == "lut" {
+                match self.lut(&e.file) {
+                    Some((view, size)) => {
+                        u.p[15] = size as f32;
+                        lut_view = Some(view);
+                    }
+                    None => continue,
+                }
+            }
+            // Background removal: a small copy for the segmenter (unless one is still on its way),
+            // then the newest mask.
+            let mut seg_view: Option<wgpu::TextureView> = None;
+            if e.kind == "bgremove" {
+                let idle = self.seg(job.source).state.load(std::sync::atomic::Ordering::Acquire) == 0;
+                if idle && !self.seg_reads.iter().any(|(_, s)| s == job.source) {
+                    let n = crate::segment::SIZE;
+                    let small = self.alloc(n, n);
+                    let mut su = base;
+                    su.size = [n as f32, n as f32];
+                    su.inv = [1.0 / n as f32, 1.0 / n as f32];
+                    let slot = uniforms.len();
+                    uniforms.push(su);
+                    let pipeline = self.pipeline("fx_segprep").clone();
+                    draws.push((pipeline, self.pool[orig].view.clone(), self.blank.clone(), small, slot));
+                    self.seg_reads.push((small, job.source.clone()));
+                }
+                seg_view = Some(self.seg(job.source).mask_view.clone());
+            }
             let custom = if e.kind == "custom" {
                 match self.custom_pipeline(&e.code) {
                     Some(p) => Some(p),
@@ -540,6 +791,8 @@ impl Effects {
                         Src::Cur | Src::Orig => self.pool[orig].view.clone(),
                         Src::Tmp(i) => tmp[i].map(|t| self.pool[t].view.clone()).unwrap_or_else(|| self.blank.clone()),
                         Src::Mask => mask_view.clone().unwrap_or_else(|| self.blank.clone()),
+                        Src::Lut => lut_view.clone().unwrap_or_else(|| self.blank.clone()),
+                        Src::Seg => seg_view.clone().unwrap_or_else(|| self.blank.clone()),
                     }
                 };
                 let (input, aux) = (view(pass.input), view(pass.aux));
@@ -578,12 +831,35 @@ mod tests {
         for kind in [
             "color", "rainbow", "wobble", "scanlines", "chroma", "glitch", "kaleido", "swirl", "ripple", "neon", "invert", "sepia", "thermal", "nightvision",
             "vignette", "fisheye", "shake", "mask", "blur", "tiltshift", "motion", "zoomblur", "pixelate", "stroke", "glow", "shadow", "crt", "vhs", "matrix",
-            "posterize", "dither", "ntsc", "interlace", "displace", "gradient", "noise",
+            "posterize", "dither", "ntsc", "interlace", "displace", "gradient", "noise", "chromakey", "lut", "bgremove",
         ] {
             for p in passes_for(kind).unwrap() {
                 assert!(module.entry_points.iter().any(|e| e.name == p.entry), "{kind}: no entry point {}", p.entry);
             }
         }
+    }
+
+    #[test]
+    fn cube_luts_are_read_into_slices() {
+        // 2³ identity: red fastest, then green, then blue.
+        let mut text = String::from("# comment\nTITLE \"id\"\nLUT_3D_SIZE 2\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 1 1 1\n");
+        for b in 0..2 {
+            for g in 0..2 {
+                for r in 0..2 {
+                    text.push_str(&format!("{r}.0 {g}.0 {b}.0\n"));
+                }
+            }
+        }
+        let (n, px) = parse_cube(&text).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(px.len(), 2 * 2 * 2 * 4);
+        // Texture (x = b·N + r, y = g): pixel x=3 (b=1, r=1), y=1 (g=1) is white.
+        let at = |x: usize, y: usize| &px[(y * 4 + x) * 4..(y * 4 + x) * 4 + 3];
+        assert_eq!(at(3, 1), &[255, 255, 255]);
+        assert_eq!(at(1, 0), &[255, 0, 0], "b=0, r=1, g=0: red");
+        assert_eq!(at(2, 0), &[0, 0, 255], "b=1, r=0, g=0: blue");
+        assert!(parse_cube("LUT_1D_SIZE 16\n").is_err());
+        assert!(parse_cube("LUT_3D_SIZE 4\n0 0 0\n").is_err(), "too few entries");
     }
 
     #[test]

@@ -68,6 +68,35 @@ set to turn off when hidden, not shown anywhere), it's skipped and Metrr says so
   source width ÷ file width.
 - `audioTimeline` records fader moves and mutes (`volume` is linear gain).
 - `assets` maps each file path a source used to its copy in the folder.
+- A separate source with `audioStrip` has that mixer strip's sound in its own file (Sound in its
+  own file, 0.23; kept even while the strip is muted). The program's stem with the same `id` has the
+  same sound, so an editor plays one or the other. No `audioStrip`: the file is video only.
+
+## Clips (Save Clip, 0.23)
+
+A clip folder (`<clips folder>/Clip <date time>/`) is laid out like an editable recording and
+its `project.metrr.json` is the same format, plus:
+
+```jsonc
+"kind": "clip",
+"clip": {
+  "label": "", "source": "deck",
+  "pressedAt": "<ISO time>", "requestedSeconds": 30, "afterSeconds": 0,
+  "inFrame": 84, "outFrame": 1883,
+  "twitch": { "markerId": null, "clipUrl": null }
+}
+```
+
+- The files start on a keyframe a little before the requested moment; `inFrame` / `outFrame` are
+  the first and last frames of the requested seconds in the program file. Separate sources line up
+  by `offsetFrames` as usual (it can be negative in a clip).
+- `project.metrr.json` is written last (under a temporary name, then renamed): when it appears,
+  the clip is complete. Normal recordings may carry `"kind": "recording"`; a missing `kind` means a
+  recording.
+- `twitch` may also have `markerError` / `clipError` saying why Twitch didn't make one.
+- Metrr Studio writes `suite.json` (`%APPDATA%\Metrr\suite.json`, on Mac
+  `~/Library/Application Support/Metrr/suite.json`) with `clipsFolder`, `remotePort` and
+  `studioVersion`, keeping any other keys in it.
 
 ## Rebuilding it in an editor
 

@@ -113,6 +113,13 @@ async function main() {
 
   console.log(`\nEngine ready (${profile}): ${path.relative(process.cwd(), target)}`);
 
+  // Background removal (0.23): ONNX Runtime next to the engine, loaded when the effect is used.
+  try {
+    await require('./setup-onnxruntime').main();
+  } catch (err) {
+    console.error(`\nONNX Runtime wasn't set up (${err.message}); background removal will say it's missing.`);
+  }
+
   // The virtual camera (Windows 11): its own DLL, put next to the engine. The installer registers
   // it (regsvr32); a dev build can do that from Settings → Output → Install virtual camera.
   if (process.platform === 'win32') {

@@ -1,4 +1,4 @@
-// Metrr community overlays: Chat box, Alerts, Goal bar, Subathon timer. One page per source;
+// Metrr community overlays: Chat box, Alerts, Goal bar, Subathon timer, Strata Live Subathon. One page per source;
 // Metrr hands it the source's settings with window.metrrWidget(src) and live data with
 // window.metrrFeed({ channel, data }).
 (() => {
@@ -268,9 +268,9 @@
   // ---------------------------------------------------------------------------
   // Goal bar
   // ---------------------------------------------------------------------------
-  function goalValue() {
+  function goalValue(type = src.goalType) {
     const c = data.counts || {};
-    switch (src.goalType) {
+    switch (type) {
       case 'subs':
         return c.subs ?? c.newSubs ?? 0;
       case 'bits':
@@ -295,6 +295,35 @@
     g.querySelector('.g-num').textContent = `${v.toLocaleString()} / ${target.toLocaleString()}`;
     g.querySelector('.g-fill').style.width = `${Math.min(100, (v / target) * 100)}%`;
     g.classList.toggle('done', v >= target);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Strata Live Subathon (0.23): the graphic designed in Strata, drawn here with the live
+  // timer and count (strata-subathon.js is Strata's own generator)
+  // ---------------------------------------------------------------------------
+  let strataKey = '';
+  function hms(sec) {
+    const s = Math.max(0, Math.floor(sec)), pad = (n) => String(n).padStart(2, '0');
+    return `${pad(Math.floor(s / 3600))}:${pad(Math.floor((s % 3600) / 60))}:${pad(s % 60)}`;
+  }
+  function drawStrataSubathon() {
+    const S = window.StrataSubathon;
+    if (!S || !src.subathon) return;
+    let cv = root.querySelector('canvas.strata-sub');
+    if (!cv) {
+      root.innerHTML = '<canvas class="strata-sub"></canvas>';
+      cv = root.querySelector('canvas.strata-sub');
+      cv.style.cssText = 'position:absolute; inset:0; width:100%; height:100%; object-fit:contain;';
+      strataKey = '';
+    }
+    const st = data.subathon || {};
+    const left = st.started ? (st.running && st.endsAt ? (st.endsAt - Date.now()) / 1000 : st.remaining || 0) : null;
+    const timer = left == null ? src.subathon.timer || '00:00:00' : left <= 0 ? src.doneText || '00:00:00' : hms(left);
+    const current = src.countFrom === 'strata' ? Number(src.subathon.current) || 0 : (Number(src.countStart) || 0) + Number(goalValue(src.countFrom || 'newSubs') || 0);
+    const key = `${timer}|${current}|${JSON.stringify(src.subathon)}`;
+    if (key === strataKey) return;
+    strataKey = key;
+    S.render(S.subathonTemplate({ ...src.subathon, current, timer }), cv);
   }
 
   // ---------------------------------------------------------------------------
@@ -354,6 +383,11 @@
       drawSubathon();
       tick = setInterval(drawSubathon, 250);
     }
+    if (kind === 'strata-subathon') {
+      strataKey = '';
+      drawStrataSubathon();
+      tick = setInterval(drawStrataSubathon, 250);
+    }
   }
 
   window.metrrWidget = (next) => {
@@ -409,10 +443,12 @@
       case 'community:counts':
         data.counts = d;
         if (kind === 'goal') drawGoal();
+        if (kind === 'strata-subathon') drawStrataSubathon();
         break;
       case 'community:subathon':
         data.subathon = d;
         if (kind === 'subathon') drawSubathon();
+        if (kind === 'strata-subathon') drawStrataSubathon();
         break;
       case 'community:status': {
         const both = Boolean(d.channel && d.kick && d.kick.channel);

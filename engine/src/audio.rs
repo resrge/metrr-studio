@@ -126,6 +126,15 @@ pub struct AudioSourceDesc {
 
 /// The longest sync offset.
 pub const MAX_SYNC_OFFSET_MS: f32 = 2000.0;
+/// The most plugin latency compensated for (200 ms): beyond that a plugin is meant for mixing, not live.
+pub const MAX_PLUGIN_LATENCY: usize = SAMPLE_RATE as usize / 5;
+
+/// Plugin delay compensation: given each strip's plugin latency (frames), how long each one waits so
+/// they all line up with the slowest (capped at MAX_PLUGIN_LATENCY).
+fn compensation(latency: &[usize]) -> Vec<usize> {
+    let most = latency.iter().map(|l| (*l).min(MAX_PLUGIN_LATENCY)).max().unwrap_or(0);
+    latency.iter().map(|l| most - (*l).min(most)).collect()
+}
 
 /// A delay line for the sync offset.
 #[derive(Default)]
@@ -137,6 +146,10 @@ struct Delay {
 impl Delay {
     fn run(&mut self, ms: f32, block: &mut [f32]) {
         let frames = (ms.clamp(0.0, MAX_SYNC_OFFSET_MS) / 1000.0 * SAMPLE_RATE as f32).round() as usize;
+        self.run_frames(frames, block);
+    }
+
+    fn run_frames(&mut self, frames: usize, block: &mut [f32]) {
         let want = frames * CHANNELS;
         if want != self.len {
             // Changed: start over with silence (a jump is better than a pitch slide here).
@@ -541,7 +554,14 @@ struct ActiveSource {
     /// This block, after filters and fader (before ducking), when there is one.
     block: Vec<f32>,
     has_block: bool,
+    /// A muted strip's block as if it weren't muted (filters and volume), for separate source
+    /// files: muting is about what viewers hear, and the file keeps the sound for editing.
+    unmuted: Option<Vec<f32>>,
     delay: Delay,
+    /// Plugin delay compensation (0.24): a strip without (or with less) VST latency waits this many
+    /// frames so every strip lines up with the slowest one.
+    comp: Delay,
+    comp_frames: usize,
 }
 
 impl ActiveSource {
@@ -561,7 +581,10 @@ impl ActiveSource {
             duck_gain: 1.0,
             block: vec![0.0; BLOCK_SAMPLES],
             has_block: false,
+            unmuted: None,
                 delay: Delay::default(),
+                comp: Delay::default(),
+                comp_frames: 0,
         };
         s.open();
         s
@@ -635,6 +658,13 @@ impl ActiveSource {
         // Filters run before the fader (like a channel strip on a desk), so the meter shows
         // what actually goes out.
         self.filters.process(block);
+        self.comp.run_frames(self.comp_frames, block);
+        self.unmuted = if self.desc.muted {
+            let v = self.desc.volume.max(0.0);
+            Some(block.iter().map(|x| x * v).collect())
+        } else {
+            None
+        };
         let target = if self.desc.muted { 0.0 } else { self.desc.volume.max(0.0) };
         let (from, to) = self.next_gain(target);
         let frames = (block.len() / CHANNELS).max(1) as f32;
@@ -872,6 +902,17 @@ type Sinks = Arc<Mutex<HashMap<String, BlockSink>>>;
 /// Editable recording: every strip's own 10 ms block (after its filters, fader and ducking:
 /// what went into the mix), by strip id. Sent just before the matching `MixBlock`.
 pub type StemBlock = Vec<(String, Vec<f32>)>;
+
+/// A stem id ending in this takes the strip's sound even while it's muted.
+pub const UNMUTED: &str = "#unmuted";
+
+/// The samples for one stem id: "<strip>" as heard (muted = silent), "<strip>#unmuted" with the
+/// sound kept while muted (its own entry when muted, else the same as heard). None = no sound
+/// from that strip this block.
+pub fn stem_samples<'a>(stems: &'a StemBlock, id: &str) -> Option<&'a [f32]> {
+    let find = |k: &str| stems.iter().find(|(sid, _)| sid == k).map(|(_, b)| &b[..]);
+    find(id).or_else(|| id.strip_suffix(UNMUTED).and_then(find))
+}
 pub type StemSink = Sender<Arc<StemBlock>>;
 type StemSinks = Arc<Mutex<HashMap<String, StemSink>>>;
 
@@ -987,7 +1028,10 @@ fn mixer_thread(rx: Receiver<Command>, levels: Arc<Mutex<Levels>>, sinks: Sinks,
                                 duck_gain: 1.0,
                                 block: vec![0.0; BLOCK_SAMPLES],
                                 has_block: false,
+                                unmuted: None,
                 delay: Delay::default(),
+                comp: Delay::default(),
+                comp_frames: 0,
                             }
                         })
                         .collect();
@@ -1065,6 +1109,12 @@ fn mixer_thread(rx: Receiver<Command>, levels: Arc<Mutex<Levels>>, sinks: Sinks,
 
         let mut tracks: MixBlock = std::array::from_fn(|_| vec![0.0f32; BLOCK_SAMPLES]);
         let mut monitor_mix = vec![0.0f32; BLOCK_SAMPLES];
+        // 0) Plugin delay compensation: VST plugins that look ahead report a latency; every other
+        //    strip waits the difference so voices and game audio stay together (capped).
+        let lat: Vec<usize> = sources.iter().chain(feeds.iter()).map(|s| s.filters.latency_frames()).collect();
+        for (s, c) in sources.iter_mut().chain(feeds.iter_mut()).zip(compensation(&lat)) {
+            s.comp_frames = c;
+        }
         // 1) Every strip makes its block (filters and fader applied).
         for s in sources.iter_mut().chain(feeds.iter_mut()) {
             let mut block = std::mem::take(&mut s.block);
@@ -1130,12 +1180,14 @@ fn mixer_thread(rx: Receiver<Command>, levels: Arc<Mutex<Levels>>, sinks: Sinks,
             // locks are held together so a sink added meanwhile gets matching pairs.
             let stem_sinks = lock(&stem_sinks);
             if !stem_sinks.is_empty() {
-                let stems: StemBlock = sources
-                    .iter()
-                    .chain(feeds.iter())
-                    .filter(|s| s.has_block && s.desc.monitor != MonitorMode::Only)
-                    .map(|s| (s.desc.id.clone(), s.block.clone()))
-                    .collect();
+                let mut stems: StemBlock = Vec::new();
+                for s in sources.iter().chain(feeds.iter()).filter(|s| s.has_block && s.desc.monitor != MonitorMode::Only) {
+                    stems.push((s.desc.id.clone(), s.block.clone()));
+                    // Muted: also the sound it would have, under "<id>#unmuted" (see stem_samples).
+                    if let Some(u) = &s.unmuted {
+                        stems.push((format!("{}{UNMUTED}", s.desc.id), u.clone()));
+                    }
+                }
                 let stems = Arc::new(stems);
                 for tx in stem_sinks.values() {
                     let _ = tx.send(stems.clone());
@@ -1285,7 +1337,10 @@ mod tests {
                 duck_gain: 1.0,
                 block: vec![0.0; BLOCK_SAMPLES],
                 has_block: false,
+                unmuted: None,
                 delay: Delay::default(),
+                comp: Delay::default(),
+                comp_frames: 0,
             };
             lock(&s.buffer).extend(std::iter::repeat(0.5f32).take(BLOCK_SAMPLES * 8));
             s
@@ -1315,7 +1370,29 @@ mod tests {
     }
 
     #[test]
-    fn sync_offset_delays_by_the_set_time() {
+    fn plugin_latency_lines_strips_up() {
+        assert_eq!(compensation(&[0, 0]), vec![0, 0]);
+        // A mic with a 5 ms look-ahead limiter (240 frames): game audio waits 240 frames, the mic none.
+        assert_eq!(compensation(&[240, 0, 0]), vec![0, 240, 240]);
+        assert_eq!(compensation(&[240, 96]), vec![0, 144]);
+        // A plugin reporting seconds of latency is capped.
+        assert_eq!(compensation(&[480_000, 0]), vec![0, MAX_PLUGIN_LATENCY]);
+        // The delay line itself, in frames.
+        let mut d = Delay::default();
+        let mut out = Vec::new();
+        for i in 0..3 {
+            let mut block = vec![0.0f32; BLOCK_SAMPLES];
+            if i == 0 {
+                block[0] = 1.0;
+            }
+            d.run_frames(240, &mut block);
+            out.extend(block);
+        }
+        assert_eq!(out.iter().position(|&v| v > 0.5), Some(240 * CHANNELS));
+    }
+
+    #[test]
+        fn sync_offset_delays_by_the_set_time() {
         let mut d = Delay::default();
         // 100 ms = 4800 frames = 9600 samples; feed a click in the first block.
         let mut out = Vec::new();
@@ -1355,7 +1432,10 @@ mod tests {
             duck_gain: 1.0,
             block: vec![0.0; BLOCK_SAMPLES],
             has_block: false,
+            unmuted: None,
             delay: Delay::default(),
+            comp: Delay::default(),
+            comp_frames: 0,
         };
         assert_eq!(s.next_gain(1.0), (1.0, 1.0));
         // Music down to -20 dB over 1 s: 100 blocks, halfway it's about -10 dB.
@@ -1399,7 +1479,10 @@ mod tests {
             duck_gain: 1.0,
             block: vec![0.0; BLOCK_SAMPLES],
             has_block: false,
+            unmuted: None,
                 delay: Delay::default(),
+                comp: Delay::default(),
+                comp_frames: 0,
         };
         let mut scratch = vec![0.0; BLOCK_SAMPLES];
         let fresh = || -> MixBlock { std::array::from_fn(|_| vec![0.0f32; BLOCK_SAMPLES]) };
@@ -1425,6 +1508,28 @@ mod tests {
         let mut mix = fresh();
         s.mix_into(&mut mix, &mut scratch, &mut vec![0.0; BLOCK_SAMPLES]);
         assert!(mix.iter().flatten().all(|&v| v == 0.0), "muted");
+        // ...but a separate source file keeps the sound (filters and volume, not the mute).
+        let kept = s.unmuted.as_ref().expect("muted strips keep their sound for source files");
+        assert!(kept.iter().all(|&v| (v - 0.4).abs() < 1e-6), "0.8 * 0.5 volume, unmuted");
+        s.desc.muted = false;
+        lock(&s.buffer).extend(std::iter::repeat(0.8).take(BLOCK_SAMPLES));
+        s.mix_into(&mut mix, &mut scratch, &mut vec![0.0; BLOCK_SAMPLES]);
+        assert!(s.unmuted.is_none(), "unmuted: the normal block is used");
+    }
+
+    #[test]
+    fn stem_samples_keep_sound_while_muted() {
+        let heard = vec![0.0f32; 4];
+        let kept = vec![0.5f32; 4];
+        let other = vec![0.2f32; 4];
+        // Muted mic: silent as heard, its own "#unmuted" entry with the sound.
+        let muted: StemBlock = vec![("mic".into(), heard.clone()), (format!("mic{UNMUTED}"), kept.clone()), ("game".into(), other.clone())];
+        assert_eq!(stem_samples(&muted, "mic"), Some(&heard[..]));
+        assert_eq!(stem_samples(&muted, &format!("mic{UNMUTED}")), Some(&kept[..]));
+        // Not muted: "#unmuted" is the same as heard.
+        assert_eq!(stem_samples(&muted, &format!("game{UNMUTED}")), Some(&other[..]));
+        // No sound from that strip this block.
+        assert_eq!(stem_samples(&muted, &format!("cam{UNMUTED}")), None);
     }
 
     #[test]

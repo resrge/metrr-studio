@@ -258,6 +258,11 @@ class RemoteServer {
     }
   }
 
+  /** Send an event (e.g. { op: 'clip', clip }) to every signed-in client. */
+  event(msg) {
+    for (const c of this.clients) if (c.authed) c.send(msg);
+  }
+
   /** Send the new state to every signed-in client. */
   broadcast(state) {
     for (const c of this.clients) if (c.authed) c.send({ op: 'state', state });

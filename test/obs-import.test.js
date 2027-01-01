@@ -121,7 +121,8 @@ const text = [...gaming.items, ...collection.bundles.flatMap((b) => b.items)].fi
 assert.strictEqual(text.source.color, '#ffffffff'); assert.strictEqual(text.source.bold, true); assert.strictEqual(text.source.outline, 4);
 // report
 assert.ok(report.unsupported.some((u) => u.what === 'Mystery'), 'NDI reported');
-assert.ok(report.unsupported.some((u) => u.what.startsWith('Chroma Key')), 'chroma key reported');
+assert.ok(!report.unsupported.some((u) => u.what.startsWith('Chroma Key')), 'chroma key comes over (0.23)');
+assert.deepStrictEqual(cam.effects, [{ kind: 'chromakey', enabled: true, p: [0.4, 0.08, 0.1], c: ['#00ff00'] }], 'as a Chroma key effect');
 assert.ok(report.unsupported.some((u) => u.what.startsWith('VST')), 'VST reported');
 assert.ok(report.missing.some((m) => m.path.endsWith('starting.html')), 'missing local page reported');
 assert.ok(report.relinked.length >= 3, 'relinked files listed');

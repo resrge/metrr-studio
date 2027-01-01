@@ -1101,3 +1101,17 @@ input.hotkey.failed { border-color: #e5484d; }
 
 /* macOS: the virtual camera is Windows 11 only for now. */
 body[data-platform="darwin"] #vcamToggle { display: none; }
+
+/* VST3 plugins in the filters window (0.23) */
+.vst-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+.vst-list:empty { display: none; }
+.vst-row { border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; }
+.vst-top { display: flex; align-items: center; gap: 6px; }
+.vst-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.vst-state { font-size: 11px; opacity: 0.7; white-space: nowrap; }
+.vst-state.err { color: #ff6b6b; opacity: 1; white-space: normal; }
+.vst-top .btn.small { padding: 2px 7px; }
+.vst-params { display: grid; grid-template-columns: minmax(90px, 1fr) 2fr 70px; gap: 4px 8px; align-items: center; margin-top: 6px; font-size: 12px; max-height: 260px; overflow: auto; }
+.vst-params .pv { text-align: right; opacity: 0.8; font-variant-numeric: tabular-nums; }
+.vst-add { display: flex; gap: 6px; align-items: center; }
+.vst-add select { flex: 1; min-width: 0; }

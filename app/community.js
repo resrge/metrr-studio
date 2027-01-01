@@ -16,13 +16,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 const C = require('./shared/chat-core');
 const { KickChat } = require('./kick-chat');
+const { KickAlerts } = require('./kick-alerts');
 const { Cosmetics } = require('./shared/chat-cosmetics');
 
 const CHAT_SCOPES = ['user:write:chat', 'user:read:emotes', 'moderator:manage:chat_messages', 'moderator:manage:banned_users'];
 const EVENT_SCOPES = ['moderator:read:followers', 'channel:read:subscriptions', 'bits:read'];
 const SCOPES = [...CHAT_SCOPES, ...EVENT_SCOPES];
 
-const EVENT_TYPES = ['follow', 'sub', 'resub', 'gift', 'bits', 'raid'];
+const EVENT_TYPES = ['follow', 'sub', 'resub', 'gift', 'bits', 'raid', 'kicks'];
 
 const DEFAULT_CONFIG = {
   channel: '', // used when you're not signed in with Twitch
@@ -36,6 +37,7 @@ const DEFAULT_CONFIG = {
     gift: { on: true, text: '{name} gifted {amount} subs!', sound: '', volume: 0.8, image: '', duration: 7, min: 1 },
     bits: { on: true, text: '{name} cheered {amount} bits!', sound: '', volume: 0.8, image: '', duration: 6, min: 1 },
     raid: { on: true, text: '{name} is raiding with {amount} viewers!', sound: '', volume: 0.8, image: '', duration: 8, min: 1 },
+    kicks: { on: true, text: '{name} sent {amount} Kicks!', sound: '', volume: 0.8, image: '', duration: 6, min: 1 },
   },
   gapSeconds: 1,
   subathon: { follow: 0, sub: 300, gift: 300, bits100: 60, raid: 0, capHours: 0 },
@@ -115,6 +117,7 @@ function subathonSeconds(rules, ev) {
     case 'gift':
       return rules.gift * (ev.amount || 1) * (ev.tier || 1);
     case 'bits':
+    case 'kicks': // Kick's own currency, worth the same as bits (100 = a dollar)
       return Math.floor(((ev.amount || 0) / 100) * rules.bits100);
     case 'raid':
       return rules.raid;
@@ -172,6 +175,15 @@ class Community {
         if (state === 'joined' && this.kick.info) this.kickJoined();
         this.emit('community:status', this.status());
       },
+    });
+    // Kick alerts (0.24): your own channel's, when you're signed in with Kick.
+    this.kickAlerts = new KickAlerts({
+      helper: () => (o.kickHelper ? o.kickHelper() : ''),
+      call: (fn) => (o.kickWith ? o.kickWith(fn) : Promise.reject(new Error('Not signed in with Kick'))),
+      kickApi: (tok, method, p, body) => o.kickApi(tok, method, p, body),
+      fetch: (url, opts) => this.fetch(url, opts),
+      onEvent: (e) => this.addEvent(e),
+      onState: () => this.emit('community:status', this.status()),
     });
   }
 
@@ -256,6 +268,8 @@ class Community {
       canDelete: mine && scopes.includes('moderation:chat_message:manage'),
       isBroadcaster: mine,
       userId: (this.kick.info && this.kick.info.userId) || '',
+      alerts: this.kickAlerts ? this.kickAlerts.state : 'off',
+      alertsMessage: this.kickAlerts ? this.kickAlerts.message : '',
     };
   }
 
@@ -308,6 +322,8 @@ class Community {
 
   /** Kick chat: the channel set in Settings, or your own when you're signed in with Kick. */
   async startKick() {
+    if (this.o.kickToken && this.o.kickToken() && this.o.kickApi) this.kickAlerts.start();
+    else this.kickAlerts.stop();
     let slug = this.config.kickChannel;
     if (!slug && this.o.kickToken && this.o.kickToken() && this.o.kickCall) {
       if (!this.kickSlug) {
@@ -377,6 +393,7 @@ class Community {
     if (this.chat) try { this.chat.close(); } catch { /* closed */ }
     this.chat = null;
     this.kick.stop();
+    this.kickAlerts.stop();
     this.stopEventSub();
     this.cosmetics.stop();
     clearTimeout(this.alertTimer);
@@ -771,6 +788,7 @@ class Community {
       gift: { name: 'generous_viewer', tier: 1, amount: 5 },
       bits: { name: 'cheer_fan', amount: 500, message: 'Cheer500 GG!' },
       raid: { name: 'friendly_streamer', amount: 42 },
+      kicks: { name: 'kick_fan', amount: 500, message: 'w', platform: 'kick' },
     };
     if (!samples[type]) return;
     this.addEvent({ id: `test-${Date.now()}`, at: Date.now(), type, ...samples[type] }, { test: true });
@@ -784,7 +802,7 @@ class Community {
   queueAlert(e, force = false) {
     const cfg = this.config.alerts[e.type];
     if (!cfg || (!cfg.on && !force)) return;
-    if (!force && (e.type === 'gift' || e.type === 'bits' || e.type === 'raid') && (e.amount || 0) < cfg.min) return;
+    if (!force && ['gift', 'bits', 'raid', 'kicks'].includes(e.type) && (e.amount || 0) < cfg.min) return;
     this.queue.push(e);
     if (this.queue.length > 50) this.queue.shift();
     if (!this.showing) this.nextAlert();

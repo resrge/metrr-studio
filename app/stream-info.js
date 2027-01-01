@@ -25,9 +25,11 @@ const DEFAULT_APPS = {
 };
 
 // Chat, alerts and goals (0.17, community.js) ride on the same sign-in.
-const TWITCH_SCOPES = ['channel:manage:broadcast', ...require('./community').SCOPES].join(' ');
+// clips:edit: Save Clip's "Also make a Twitch clip" (0.23).
+const TWITCH_SCOPES = ['channel:manage:broadcast', 'clips:edit', ...require('./community').SCOPES].join(' ');
 // chat:write + moderation (0.20): chatting and moderating Kick chat from Metrr.
-const KICK_SCOPES = 'user:read channel:read channel:write chat:write moderation:ban moderation:chat_message:manage';
+// events:subscribe (0.24): Kick alerts (follows, subs, gifts, Kicks) sent to Metrr's server for you.
+const KICK_SCOPES = 'user:read channel:read channel:write chat:write moderation:ban moderation:chat_message:manage events:subscribe';
 const KICK_PORT = 47821;
 const KICK_REDIRECT = `http://localhost:${KICK_PORT}/callback`;
 
